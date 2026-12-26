@@ -42,6 +42,7 @@ def evaluate_clean_accuracy(
     model: nn.Module,
     loader: DataLoader,
     device: torch.device,
+    use_amp: bool = False,
 ) -> float:
     """Compute clean classification accuracy on a DataLoader.
 
@@ -49,17 +50,22 @@ def evaluate_clean_accuracy(
         model: Classifier accepting ``[0, 1]`` images.
         loader: Evaluation DataLoader.
         device: Target PyTorch device.
+        use_amp: If True and on CUDA, run forward in FP16 autocast.
 
     Returns:
         Accuracy in ``[0, 1]``.
     """
     model.eval()
+    amp_enabled = bool(use_amp and device.type == "cuda")
     correct = 0
     total = 0
     for x, y in loader:
         x = x.to(device, non_blocking=True)
+        if amp_enabled:
+            x = x.to(memory_format=torch.channels_last)
         y = y.to(device, non_blocking=True)
-        preds = model(x).argmax(dim=1)
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+            preds = model(x).argmax(dim=1)
         correct += (preds == y).sum().item()
         total += y.size(0)
     return correct / max(total, 1)
@@ -72,6 +78,7 @@ def evaluate_pgd_accuracy(
     eps: float = EPS_8,
     step_size: float = STEP_2,
     num_steps: int = 10,
+    use_amp: bool = False,
 ) -> float:
     """Compute PGD-k robust accuracy (hard-label CE attack) on a DataLoader.
 
@@ -82,15 +89,20 @@ def evaluate_pgd_accuracy(
         eps: L-infinity budget in ``[0, 1]`` pixel space.
         step_size: PGD step size in ``[0, 1]`` pixel space.
         num_steps: Number of PGD steps (10 for validation, 20 for test).
+        use_amp: If True and on CUDA, use FP16 autocast (used for fast
+            per-epoch validation; final test PGD-20 stays pure FP32).
 
     Returns:
         Robust accuracy in ``[0, 1]``.
     """
     model.eval()
+    amp_enabled = bool(use_amp and device.type == "cuda")
     correct = 0
     total = 0
     for x, y in loader:
         x = x.to(device, non_blocking=True)
+        if amp_enabled:
+            x = x.to(memory_format=torch.channels_last)
         y = y.to(device, non_blocking=True)
         x_adv = pgd_linf_attack(
             model,
@@ -101,11 +113,12 @@ def evaluate_pgd_accuracy(
             num_steps=num_steps,
             random_start=True,
             loss_type="ce",
+            use_amp=amp_enabled,
         )
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
             preds = model(x_adv).argmax(dim=1)
-            correct += (preds == y).sum().item()
-            total += y.size(0)
+        correct += (preds == y).sum().item()
+        total += y.size(0)
     return correct / max(total, 1)
 
 
@@ -172,7 +185,11 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
     train_loader = loaders["train"]
     val_loader = loaders["val"]
 
+    amp_enabled = bool(cfg.use_amp and device.type == "cuda")
     model = build_resnet18(num_classes=10, normalize_input=True).to(device)
+    if amp_enabled:
+        model = model.to(memory_format=torch.channels_last)
+
     optimizer = torch.optim.SGD(
         model.parameters(),
         lr=cfg.lr,
@@ -184,6 +201,7 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
         milestones=list(cfg.lr_milestones),
         gamma=cfg.lr_gamma,
     )
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
     # Load fixed reference network if required (Part A and Part B).
     ref_model: Optional[nn.Module] = None
@@ -193,6 +211,8 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
                 f"Model {cfg.model_name} requires cfg.ref_checkpoint to be set."
             )
         ref_model = load_checkpoint_model(cfg.ref_checkpoint, device=device, eval_mode=True)
+        if amp_enabled:
+            ref_model = ref_model.to(memory_format=torch.channels_last)
 
     # Load fixed SSIM calibration constants c and r_bar if required (Part B & C).
     c_val: Optional[float] = None
@@ -222,7 +242,7 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
     if verbose:
         print(
             f"[{save_name}] Starting training ({cfg.model_name}) on {device} | "
-            f"epochs={cfg.epochs}, eps={cfg.eps*255:.1f}/255, "
+            f"amp={amp_enabled}, epochs={cfg.epochs}, eps={cfg.eps*255:.1f}/255, "
             f"ref={cfg.ref_checkpoint}, c={c_val}, const_r={constant_r}, "
             f"part_b_mode={cfg.part_b_mode}"
         )
@@ -238,16 +258,19 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
 
         for x, y in train_loader:
             x = x.to(device, non_blocking=True)
+            if amp_enabled:
+                x = x.to(memory_format=torch.channels_last)
             y = y.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
 
             if cfg.model_name == "Clean":
-                loss, step_info = clean_training_step(model, x, y)
+                loss, step_info = clean_training_step(model, x, y, use_amp=amp_enabled)
                 train_acc_val = step_info["train_acc"]
             elif cfg.model_name in {"AT-8", "AT-4"}:
                 loss, step_info = standard_at_step(
-                    model, x, y, eps=cfg.eps, step_size=cfg.step_size, pgd_steps=cfg.pgd_steps
+                    model, x, y, eps=cfg.eps, step_size=cfg.step_size,
+                    pgd_steps=cfg.pgd_steps, use_amp=amp_enabled
                 )
                 train_acc_val = step_info["train_pgd10_acc"]
             elif cfg.model_name in {"Soft-4", "Soft-8"}:
@@ -262,6 +285,7 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
                     pgd_steps=cfg.pgd_steps,
                     lam=cfg.soft_lambda,
                     temperature=cfg.soft_temp,
+                    use_amp=amp_enabled,
                 )
                 train_acc_val = step_info["train_pgd10_acc"]
             elif cfg.model_name in {"Label-r", "Label-c"}:
@@ -279,6 +303,7 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
                     part_b_mode=cfg.part_b_mode,
                     soft_lambda=cfg.soft_lambda,
                     constant_r=constant_r,
+                    use_amp=amp_enabled,
                 )
                 train_acc_val = step_info["train_pgd10_acc"]
             elif cfg.model_name in {"Loss-r", "Loss-c"}:
@@ -294,13 +319,15 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
                     w_min=cfg.loss_w_min,
                     kl_lambda=cfg.loss_kl_lambda,
                     constant_r=constant_r,
+                    use_amp=amp_enabled,
                 )
                 train_acc_val = step_info["train_pgd10_acc"]
             else:
                 raise ValueError(f"Unknown model_name: {cfg.model_name!r}")
 
-            loss.backward()
-            optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
 
             running_loss += step_info["loss"]
             running_train_acc += train_acc_val
@@ -311,7 +338,7 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
         scheduler.step()
 
         # Validation evaluation on the 1,000 held-out images.
-        val_clean_acc = evaluate_clean_accuracy(model, val_loader, device)
+        val_clean_acc = evaluate_clean_accuracy(model, val_loader, device, use_amp=amp_enabled)
         if cfg.model_name == "Clean":
             val_pgd10_acc = 0.0
             selection_metric = val_clean_acc
@@ -323,6 +350,7 @@ def train_model(cfg: TrainConfig, verbose: bool = True) -> Dict[str, object]:
                 eps=cfg.eps,
                 step_size=cfg.step_size,
                 num_steps=cfg.pgd_steps,
+                use_amp=amp_enabled,
             )
             selection_metric = val_pgd10_acc
 

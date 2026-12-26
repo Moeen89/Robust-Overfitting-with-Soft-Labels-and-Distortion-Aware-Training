@@ -33,10 +33,10 @@ def soft_cross_entropy(logits: torch.Tensor, target_probs: torch.Tensor) -> torc
             to 1 and are non-negative). Treated as detached targets.
 
     Returns:
-        Scalar mean cross-entropy loss over the batch.
+        Scalar mean cross-entropy loss over the batch (in FP32).
     """
-    log_probs = F.log_softmax(logits, dim=1)
-    return -(target_probs.detach() * log_probs).sum(dim=1).mean()
+    log_probs = F.log_softmax(logits.float(), dim=1)
+    return -(target_probs.detach().float() * log_probs).sum(dim=1).mean()
 
 
 def kl_divergence_per_sample(
@@ -55,11 +55,11 @@ def kl_divergence_per_sample(
         eps: Numerical floor for ``log(q_k)``.
 
     Returns:
-        1D tensor of shape ``(B,)`` with non-negative KL divergence per sample.
+        1D FP32 tensor of shape ``(B,)`` with non-negative KL divergence per sample.
     """
-    q = target_probs.detach()
+    q = target_probs.detach().float()
     log_q = torch.log(torch.clamp(q, min=eps))
-    log_p = F.log_softmax(student_logits, dim=1)
+    log_p = F.log_softmax(student_logits.float(), dim=1)
     return (q * (log_q - log_p)).sum(dim=1)
 
 
@@ -72,6 +72,7 @@ def clean_training_step(
     model: nn.Module,
     x: torch.Tensor,
     y: torch.Tensor,
+    use_amp: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Standard empirical risk minimization on clean CIFAR-10 images.
 
@@ -79,13 +80,17 @@ def clean_training_step(
         model: Classifier ``f_theta`` in ``train()`` mode.
         x: Clean images of shape ``(B, 3, 32, 32)`` in ``[0, 1]``.
         y: Ground-truth labels of shape ``(B,)``.
+        use_amp: If True and on CUDA, run forward pass in FP16 autocast.
 
     Returns:
         Tuple ``(loss, metrics_dict)``.
     """
-    logits = model(x)
-    loss = F.cross_entropy(logits, y)
-    acc = (logits.argmax(dim=1) == y).float().mean().item()
+    amp_enabled = bool(use_amp and x.is_cuda)
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+        logits = model(x)
+    logits_f = logits.float()
+    loss = F.cross_entropy(logits_f, y)
+    acc = (logits_f.argmax(dim=1) == y).float().mean().item()
     return loss, {"loss": loss.item(), "train_acc": acc}
 
 
@@ -96,6 +101,7 @@ def standard_at_step(
     eps: float,
     step_size: float,
     pgd_steps: int = 10,
+    use_amp: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Standard Madry et al. (2018) adversarial training step (Eq. 1).
 
@@ -110,17 +116,21 @@ def standard_at_step(
         eps: L-infinity budget (``8/255`` for AT-8, ``4/255`` for AT-4).
         step_size: PGD step size (``2/255`` for AT-8, ``1/255`` for AT-4).
         pgd_steps: Number of PGD steps (10).
+        use_amp: If True and on CUDA, use FP16 autocast for convolutions.
 
     Returns:
         Tuple ``(loss, metrics_dict)`` including batch PGD-10 training accuracy.
     """
+    amp_enabled = bool(use_amp and x.is_cuda)
     x_adv = pgd_linf_attack(
         model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
-        random_start=True, loss_type="ce"
+        random_start=True, loss_type="ce", use_amp=amp_enabled
     )
-    logits_adv = model(x_adv)
-    loss = F.cross_entropy(logits_adv, y)
-    adv_acc = (logits_adv.argmax(dim=1) == y).float().mean().item()
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+        logits_adv = model(x_adv)
+    logits_f = logits_adv.float()
+    loss = F.cross_entropy(logits_f, y)
+    adv_acc = (logits_f.argmax(dim=1) == y).float().mean().item()
     return loss, {"loss": loss.item(), "train_pgd10_acc": adv_acc}
 
 
@@ -137,6 +147,7 @@ def build_part_a_soft_labels(
     num_classes: int = 10,
     lam: float = 0.6,
     temperature: float = 1.0,
+    use_amp: bool = False,
 ) -> torch.Tensor:
     """Build Part A convex-combination soft labels from a fixed reference model.
 
@@ -156,13 +167,16 @@ def build_part_a_soft_labels(
         num_classes: Number of classes ``K`` (10).
         lam: Mixing weight on ``p_ref(x')`` in ``[0, 1]`` (default 0.6).
         temperature: Softmax temperature ``T`` (default 1.0).
+        use_amp: If True and on CUDA, run reference forward in FP16 autocast.
 
     Returns:
-        Detached soft-label probability tensor of shape ``(B, K)``.
+        Detached FP32 soft-label probability tensor of shape ``(B, K)``.
     """
+    amp_enabled = bool(use_amp and x_adv.is_cuda)
     one_hot = F.one_hot(y, num_classes=num_classes).float()
-    ref_logits = ref_model(x_adv)
-    p_ref = F.softmax(ref_logits / temperature, dim=1)
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+        ref_logits = ref_model(x_adv)
+    p_ref = F.softmax(ref_logits.float() / temperature, dim=1)
     return (1.0 - lam) * one_hot + lam * p_ref
 
 
@@ -176,6 +190,7 @@ def part_a_soft_label_step(
     pgd_steps: int = 10,
     lam: float = 0.6,
     temperature: float = 1.0,
+    use_amp: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Training step for Part A soft-label adversarial training (Soft-4 / Soft-8).
 
@@ -197,20 +212,24 @@ def part_a_soft_label_step(
         pgd_steps: Number of PGD steps (10).
         lam: Weight on ``p_ref(x')`` in the soft label.
         temperature: Softmax temperature on reference logits.
+        use_amp: If True and on CUDA, use FP16 autocast for convolutions.
 
     Returns:
         Tuple ``(loss, metrics_dict)``.
     """
+    amp_enabled = bool(use_amp and x.is_cuda)
     x_adv = pgd_linf_attack(
         model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
-        random_start=True, loss_type="ce"
+        random_start=True, loss_type="ce", use_amp=amp_enabled
     )
     soft_targets = build_part_a_soft_labels(
-        ref_model, x_adv, y, num_classes=10, lam=lam, temperature=temperature
+        ref_model, x_adv, y, num_classes=10, lam=lam, temperature=temperature, use_amp=amp_enabled
     )
-    logits_adv = model(x_adv)
-    loss = soft_cross_entropy(logits_adv, soft_targets)
-    adv_acc = (logits_adv.argmax(dim=1) == y).float().mean().item()
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+        logits_adv = model(x_adv)
+    logits_f = logits_adv.float()
+    loss = soft_cross_entropy(logits_f, soft_targets)
+    adv_acc = (logits_f.argmax(dim=1) == y).float().mean().item()
     return loss, {"loss": loss.item(), "train_pgd10_acc": adv_acc}
 
 
@@ -230,6 +249,7 @@ def build_part_b_distortion_labels(
     lam: float = 0.6,
     num_classes: int = 10,
     eps_num: float = 1e-6,
+    use_amp: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Build Part B distortion-aware soft labels on the probability simplex.
 
@@ -278,8 +298,10 @@ def build_part_b_distortion_labels(
         shape ``(B, K)`` and ``r_eff`` is the effective weight on
         ``p_ref(x')`` of shape ``(B,)``.
     """
-    p_ref_clean = F.softmax(ref_model(x), dim=1)
-    p_ref_adv = F.softmax(ref_model(x_adv), dim=1)
+    amp_enabled = bool(use_amp and x.is_cuda)
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+        p_ref_clean = F.softmax(ref_model(x).float(), dim=1)
+        p_ref_adv = F.softmax(ref_model(x_adv).float(), dim=1)
     r_vec = r.detach().float()
 
     if mode == "two_way":
@@ -321,6 +343,7 @@ def part_b_distortion_label_step(
     part_b_mode: Literal["two_way", "three_way", "derivative_gated"] = "two_way",
     soft_lambda: float = 0.6,
     constant_r: float | None = None,
+    use_amp: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Training step for Part B distortion-aware labels (Label-r / Label-c).
 
@@ -355,9 +378,10 @@ def part_b_distortion_label_step(
     Returns:
         Tuple ``(loss, metrics_dict)``.
     """
+    amp_enabled = bool(use_amp and x.is_cuda)
     x_adv = pgd_linf_attack(
         model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
-        random_start=True, loss_type="kl"
+        random_start=True, loss_type="kl", use_amp=amp_enabled
     )
     if constant_r is not None:
         r = torch.full((x.size(0),), float(constant_r), device=x.device, dtype=torch.float32)
@@ -372,19 +396,23 @@ def part_b_distortion_label_step(
         mode=part_b_mode,
         y=y,
         lam=soft_lambda,
+        use_amp=amp_enabled,
     )
 
-    logits_clean = model(x)
-    logits_adv = model(x_adv)
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+        logits_clean = model(x)
+        logits_adv = model(x_adv)
 
-    loss_clean = F.cross_entropy(logits_clean, y)
-    loss_robust = kl_divergence_per_sample(q_r, logits_adv).mean()
+    logits_clean_f = logits_clean.float()
+    logits_adv_f = logits_adv.float()
+    loss_clean = F.cross_entropy(logits_clean_f, y)
+    loss_robust = kl_divergence_per_sample(q_r, logits_adv_f).mean()
 
     w_clean = 1.0 / (1.0 + beta)
     w_robust = beta / (1.0 + beta)
     loss = w_clean * loss_clean + w_robust * loss_robust
 
-    adv_acc = (logits_adv.argmax(dim=1) == y).float().mean().item()
+    adv_acc = (logits_adv_f.argmax(dim=1) == y).float().mean().item()
     return loss, {
         "loss": loss.item(),
         "loss_clean": loss_clean.item(),
@@ -411,6 +439,7 @@ def part_c_distortion_loss_step(
     w_min: float = 0.35,
     kl_lambda: float = 3.0,
     constant_r: float | None = None,
+    use_amp: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Training step for Part C distortion-aware loss (Loss-r / Loss-c).
 
@@ -456,9 +485,10 @@ def part_c_distortion_loss_step(
     Returns:
         Tuple ``(loss, metrics_dict)``.
     """
+    amp_enabled = bool(use_amp and x.is_cuda)
     x_adv = pgd_linf_attack(
         model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
-        random_start=True, loss_type="ce"
+        random_start=True, loss_type="ce", use_amp=amp_enabled
     )
     if constant_r is not None:
         r = torch.full((x.size(0),), float(constant_r), device=x.device, dtype=torch.float32)
@@ -466,20 +496,23 @@ def part_c_distortion_loss_step(
         r, _ = compute_distortion_r(x, x_adv, c=c)
     r = r.detach()
 
-    logits_clean = model(x)
-    logits_adv = model(x_adv)
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+        logits_clean = model(x)
+        logits_adv = model(x_adv)
 
-    ce_adv = F.cross_entropy(logits_adv, y, reduction="none")
-    ce_clean = F.cross_entropy(logits_clean, y, reduction="none")
+    logits_clean_f = logits_clean.float()
+    logits_adv_f = logits_adv.float()
+    ce_adv = F.cross_entropy(logits_adv_f, y, reduction="none")
+    ce_clean = F.cross_entropy(logits_clean_f, y, reduction="none")
 
     w_r = w_min + (1.0 - w_min) * (1.0 - r)
-    p_clean = F.softmax(logits_clean.detach(), dim=1)
-    kl_vec = kl_divergence_per_sample(p_clean, logits_adv)
+    p_clean = F.softmax(logits_clean_f.detach(), dim=1)
+    kl_vec = kl_divergence_per_sample(p_clean, logits_adv_f)
 
     per_sample_loss = w_r * ce_adv + (1.0 - w_r) * ce_clean + kl_lambda * (1.0 - r) * kl_vec
     loss = per_sample_loss.mean()
 
-    adv_acc = (logits_adv.argmax(dim=1) == y).float().mean().item()
+    adv_acc = (logits_adv_f.argmax(dim=1) == y).float().mean().item()
     return loss, {
         "loss": loss.item(),
         "ce_adv": ce_adv.mean().item(),

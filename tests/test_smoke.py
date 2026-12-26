@@ -56,13 +56,21 @@ def run_all_tests() -> None:
     logits = model(x)
     assert logits.shape == (4, 10), f"Unexpected logits shape: {logits.shape}"
 
+    use_amp = torch.cuda.is_available()
+    if use_amp:
+        model = model.to(memory_format=torch.channels_last)
+        ref_model = ref_model.to(memory_format=torch.channels_last)
+        x = x.to(memory_format=torch.channels_last)
+
     # 2. PGD bounds check (CE and KL) + train mode preservation
     model.train()
     for loss_type in ("ce", "kl"):
         x_adv = pgd_linf_attack(
-            model, x, y, eps=EPS_8, step_size=STEP_2, num_steps=3, loss_type=loss_type
+            model, x, y, eps=EPS_8, step_size=STEP_2, num_steps=3,
+            loss_type=loss_type, use_amp=use_amp
         )
         assert model.training, "PGD must restore model.train() mode."
+        assert all(p.requires_grad for p in model.parameters()), "PGD must restore param requires_grad."
         assert x_adv.min().item() >= -1e-6 and x_adv.max().item() <= 1.0 + 1e-6
         linf = (x_adv - x).abs().max().item()
         assert linf <= EPS_8 + 1e-6, f"L-inf exceeded eps: {linf} > {EPS_8}"
@@ -77,14 +85,14 @@ def run_all_tests() -> None:
     assert not r.requires_grad
 
     # 4. Probability simplex checks for Part A & Part B labels
-    y_soft_a = build_part_a_soft_labels(ref_model, x_adv, y, lam=0.6)
+    y_soft_a = build_part_a_soft_labels(ref_model, x_adv, y, lam=0.6, use_amp=use_amp)
     assert y_soft_a.min().item() >= 0.0
     assert torch.allclose(y_soft_a.sum(dim=1), torch.ones(4, device=device), atol=1e-5)
 
     for mode in ("two_way", "three_way", "derivative_gated"):
         for r_test in (r, torch.zeros_like(r), torch.ones_like(r)):
             q_b, r_eff = build_part_b_distortion_labels(
-                ref_model, x, x_adv, r_test, mode=mode, y=y, lam=0.6
+                ref_model, x, x_adv, r_test, mode=mode, y=y, lam=0.6, use_amp=use_amp
             )
             assert torch.isfinite(q_b).all() and torch.isfinite(r_eff).all()
             assert q_b.min().item() >= -1e-6
@@ -93,15 +101,15 @@ def run_all_tests() -> None:
 
     # 5. Forward + backward checks for all objectives
     steps = [
-        ("Clean", lambda: clean_training_step(model, x, y)),
-        ("AT-8", lambda: standard_at_step(model, x, y, eps=EPS_8, step_size=STEP_2, pgd_steps=2)),
-        ("Soft-4", lambda: part_a_soft_label_step(model, ref_model, x, y, eps=EPS_8, step_size=STEP_2, pgd_steps=2)),
-        ("Label-r-2way", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="two_way")),
-        ("Label-r-3way", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="three_way")),
-        ("Label-r-deriv", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="derivative_gated")),
-        ("Label-c-deriv", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="derivative_gated", constant_r=0.5)),
-        ("Loss-r", lambda: part_c_distortion_loss_step(model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2)),
-        ("Loss-c", lambda: part_c_distortion_loss_step(model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, constant_r=0.5)),
+        ("Clean", lambda: clean_training_step(model, x, y, use_amp=use_amp)),
+        ("AT-8", lambda: standard_at_step(model, x, y, eps=EPS_8, step_size=STEP_2, pgd_steps=2, use_amp=use_amp)),
+        ("Soft-4", lambda: part_a_soft_label_step(model, ref_model, x, y, eps=EPS_8, step_size=STEP_2, pgd_steps=2, use_amp=use_amp)),
+        ("Label-r-2way", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="two_way", use_amp=use_amp)),
+        ("Label-r-3way", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="three_way", use_amp=use_amp)),
+        ("Label-r-deriv", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="derivative_gated", use_amp=use_amp)),
+        ("Label-c-deriv", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="derivative_gated", constant_r=0.5, use_amp=use_amp)),
+        ("Loss-r", lambda: part_c_distortion_loss_step(model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, use_amp=use_amp)),
+        ("Loss-c", lambda: part_c_distortion_loss_step(model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, constant_r=0.5, use_amp=use_amp)),
     ]
 
     for name, fn in steps:

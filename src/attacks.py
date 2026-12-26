@@ -26,24 +26,24 @@ def pgd_linf_attack(
     num_steps: int = 10,
     random_start: bool = True,
     loss_type: Literal["ce", "kl"] = "ce",
+    use_amp: bool = False,
 ) -> torch.Tensor:
     """Craft L-infinity PGD adversarial examples in ``[0, 1]`` pixel space.
 
-    The model is temporarily switched to ``eval()`` mode during inner
-    maximization so that adversarial crafting does not corrupt BatchNorm running
-    statistics, and its original training/eval state is restored on exit.
-    Gradients are computed strictly with respect to ``x_adv`` using
-    ``torch.autograd.grad`` without touching model parameter ``.grad`` buffers.
+    The model is temporarily switched to ``eval()`` mode and parameter gradients
+    are disabled during inner maximization so that:
+      1. Adversarial crafting does not corrupt BatchNorm running statistics.
+      2. Autograd skips computing parameter gradients ``dL/dW`` across all PGD
+         steps (only ``dL/dx`` is needed), yielding a substantial speedup.
+    When ``use_amp=True`` on CUDA, forward/backward convolutions use FP16 Tensor
+    Cores while ``x_adv`` updates, logits loss evaluation, and ``grad.sign()``
+    remain in FP32 with static loss scaling (1024x) to prevent FP16 underflow.
 
     Inner maximization objectives:
         - ``loss_type="ce"`` (Madry et al., 2018):
           ``argmax_{||x' - x||_inf <= eps, x' in [0,1]} L_CE(f_theta(x'), y)``
-          Uses the hard ground-truth label ``y`` (used in AT-8, AT-4, Part A,
-          Part C, and all PGD-10 / PGD-20 evaluations).
         - ``loss_type="kl"`` (TRADES, Zhang et al., 2019):
           ``argmax_{||x' - x||_inf <= eps, x' in [0,1]} D_KL(p_theta(x) || p_theta(x'))``
-          Maximizes prediction divergence from the detached clean prediction
-          ``p_theta(x)`` (used in Part B distortion-aware label training).
 
     Args:
         model: Target classifier accepting ``[0, 1]`` inputs and returning logits.
@@ -55,48 +55,63 @@ def pgd_linf_attack(
         random_start: If True, initialize uniformly inside the L-infinity ball
             ``[-eps, eps]`` clipped to ``[0, 1]``.
         loss_type: Inner maximization loss (``"ce"`` or ``"kl"``).
+        use_amp: If True and on CUDA, run forward/backward under FP16 autocast.
 
     Returns:
-        Detached adversarial batch ``x_adv`` of shape ``(B, C, H, W)`` satisfying
-        ``0 <= x_adv <= 1`` and ``||x_adv - x||_inf <= eps``.
+        Detached FP32 adversarial batch ``x_adv`` of shape ``(B, C, H, W)``
+        satisfying ``0 <= x_adv <= 1`` and ``||x_adv - x||_inf <= eps``.
     """
     was_training = model.training
     model.eval()
+    amp_enabled = bool(use_amp and x.is_cuda)
 
-    x_orig = x.detach()
-    if random_start:
-        delta = torch.empty_like(x_orig).uniform_(-eps, eps)
-        x_adv = torch.clamp(x_orig + delta, 0.0, 1.0).detach()
-    else:
-        x_adv = x_orig.clone().detach()
+    # Temporarily freeze parameter requires_grad so backward skips dL/dW GEMMs.
+    saved_req_grad = [p.requires_grad for p in model.parameters()]
+    for p in model.parameters():
+        p.requires_grad_(False)
 
-    # Precompute detached clean probabilities once if using TRADES KL inner max.
-    p_clean = None
-    if loss_type == "kl":
-        with torch.no_grad():
-            p_clean = F.softmax(model(x_orig), dim=1).detach()
-
-    for _ in range(num_steps):
-        x_adv.requires_grad_(True)
-        logits = model(x_adv)
-        if loss_type == "ce":
-            loss = F.cross_entropy(logits, y, reduction="sum")
-        elif loss_type == "kl":
-            assert p_clean is not None
-            # D_KL(p_clean || p_adv) = sum p_clean * (log p_clean - log p_adv)
-            log_p_adv = F.log_softmax(logits, dim=1)
-            loss = F.kl_div(log_p_adv, p_clean, reduction="sum")
+    try:
+        x_orig = x.detach()
+        if random_start:
+            delta = torch.empty_like(x_orig).uniform_(-eps, eps)
+            x_adv = torch.clamp(x_orig + delta, 0.0, 1.0).detach()
         else:
-            raise ValueError(f"Unsupported loss_type: {loss_type!r}")
+            x_adv = x_orig.clone().detach()
 
-        (grad,) = torch.autograd.grad(loss, x_adv, only_inputs=True)
-        with torch.no_grad():
-            x_adv = x_adv + step_size * grad.sign()
-            x_adv = torch.max(torch.min(x_adv, x_orig + eps), x_orig - eps)
-            x_adv = torch.clamp(x_adv, 0.0, 1.0).detach()
+        # Precompute detached clean probabilities once if using TRADES KL inner max.
+        p_clean = None
+        if loss_type == "kl":
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                p_clean = F.softmax(model(x_orig).float(), dim=1).detach()
 
-    if was_training:
-        model.train()
+        for _ in range(num_steps):
+            x_adv.requires_grad_(True)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                logits = model(x_adv)
+            logits_f = logits.float()
+            if loss_type == "ce":
+                loss = F.cross_entropy(logits_f, y, reduction="mean")
+            elif loss_type == "kl":
+                assert p_clean is not None
+                log_p_adv = F.log_softmax(logits_f, dim=1)
+                loss = F.kl_div(log_p_adv, p_clean, reduction="batchmean")
+            else:
+                raise ValueError(f"Unsupported loss_type: {loss_type!r}")
+
+            # Static scale keeps FP16 intermediate backward gradients out of underflow;
+            # sign(1024 * g) == sign(g) exactly.
+            scaled_loss = loss * 1024.0 if amp_enabled else loss
+            (grad,) = torch.autograd.grad(scaled_loss, x_adv, only_inputs=True)
+            with torch.no_grad():
+                x_adv = x_adv + step_size * grad.sign()
+                x_adv = torch.max(torch.min(x_adv, x_orig + eps), x_orig - eps)
+                x_adv = torch.clamp(x_adv, 0.0, 1.0).detach()
+    finally:
+        for p, req in zip(model.parameters(), saved_req_grad):
+            p.requires_grad_(req)
+        if was_training:
+            model.train()
+
     return x_adv
 
 

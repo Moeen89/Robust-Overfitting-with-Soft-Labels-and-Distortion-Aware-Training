@@ -214,12 +214,14 @@ def get_train_val_test_loaders(
     val_subset = Subset(full_train_clean, val_idx.tolist())
 
     pin_memory = torch.cuda.is_available()
+    persist = num_workers > 0
     train_loader = DataLoader(
         train_subset,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        persistent_workers=persist,
         drop_last=False,
     )
     val_loader = DataLoader(
@@ -228,6 +230,7 @@ def get_train_val_test_loaders(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        persistent_workers=persist,
     )
     test_loader = DataLoader(
         test_set,

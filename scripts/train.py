@@ -54,6 +54,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-name", type=str, default=None, help="Optional output folder override (defaults to --model).")
     parser.add_argument("--loss-w-min", type=float, default=0.35, help="Part C minimum adversarial CE weight floor.")
     parser.add_argument("--loss-kl-lambda", type=float, default=3.0, help="Part C distortion-gated KL weight.")
+    parser.add_argument("--no-amp", action="store_true", help="Disable FP16 AMP + channels_last on CUDA.")
     parser.add_argument("--force", action="store_true", help="Retrain even if final.pt already exists.")
     return parser.parse_args()
 
@@ -102,6 +103,7 @@ def main() -> None:
         ref_checkpoint=ref_ckpt,
         ssim_stats_path=ssim_stats,
         use_constant_r=args.model in {"Label-c", "Loss-c"},
+        use_amp=not args.no_amp,
         run_name=args.run_name,
     )
     train_model(cfg, verbose=True)

@@ -75,6 +75,8 @@ class TrainConfig:
         ref_checkpoint: Optional path to a fixed reference network checkpoint.
         ssim_stats_path: Optional path to JSON containing fixed ``c`` and ``r_bar``.
         use_constant_r: If True, use constant ``r_bar`` (control models).
+        use_amp: If True, use FP16 mixed precision + ``channels_last`` on CUDA
+            (4-5x faster on NVIDIA T4 Tensor Cores with FP32 losses/PGD updates).
         run_name: Optional checkpoint/output folder override (defaults to ``model_name``).
     """
 
@@ -104,6 +106,7 @@ class TrainConfig:
     ref_checkpoint: str | None = None
     ssim_stats_path: str | None = None
     use_constant_r: bool = False
+    use_amp: bool = True
     run_name: str | None = None
 
 
