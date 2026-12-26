@@ -8,12 +8,87 @@ SSIM measurements, and AutoAttack operate directly on valid ``[0, 1]`` images.
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+import hashlib
+import os
+import tarfile
+import urllib.request
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
+
+
+CIFAR10_TGZ_MD5: str = "c58f30108f718f92721af3b95e74349a"
+CIFAR10_MIRRORS: Tuple[str, ...] = (
+    "https://ossci-datasets.s3.amazonaws.com/cifar/cifar-10-python.tar.gz",
+    "https://air-example-data.s3.us-west-2.amazonaws.com/cifar-10-python.tar.gz",
+    "https://huggingface.co/datasets/liangnanying/cifar-10-python/resolve/main/cifar-10-python.tar.gz",
+    "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz",
+)
+
+
+def _md5_file(path: str) -> str:
+    """Compute hex MD5 checksum of a file in chunks."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_cifar10_downloaded(
+    data_dir: str = "./data",
+    mirrors: Sequence[str] = CIFAR10_MIRRORS,
+) -> None:
+    """Download and extract CIFAR-10 using fast Amazon S3 mirrors with fallback.
+
+    Tries each URL in ``mirrors`` in order, verifies the official MD5 checksum
+    (``c58f30108f718f92721af3b95e74349a``), and extracts ``cifar-10-batches-py``
+    so subsequent ``torchvision.datasets.CIFAR10(..., download=True)`` calls
+    succeed instantaneously without hitting slow university servers.
+
+    Args:
+        data_dir: Target root directory for CIFAR-10 files.
+        mirrors: Ordered sequence of ``cifar-10-python.tar.gz`` mirror URLs.
+    """
+    extracted_marker = os.path.join(data_dir, "cifar-10-batches-py", "test_batch")
+    if os.path.exists(extracted_marker):
+        return
+
+    os.makedirs(data_dir, exist_ok=True)
+    tgz_path = os.path.join(data_dir, "cifar-10-python.tar.gz")
+
+    if not (os.path.exists(tgz_path) and _md5_file(tgz_path) == CIFAR10_TGZ_MD5):
+        last_err: Exception | None = None
+        for url in mirrors:
+            try:
+                print(f"[CIFAR-10] Downloading from {url} ...")
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp, open(tgz_path, "wb") as out:
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                if _md5_file(tgz_path) == CIFAR10_TGZ_MD5:
+                    print(f"[CIFAR-10] Verified MD5 OK ({os.path.getsize(tgz_path)/1e6:.1f} MB).")
+                    break
+                print(f"[CIFAR-10] MD5 mismatch from {url}, trying next mirror...")
+                os.remove(tgz_path)
+            except Exception as exc:
+                last_err = exc
+                print(f"[CIFAR-10] Mirror failed ({exc}), trying next mirror...")
+                if os.path.exists(tgz_path):
+                    os.remove(tgz_path)
+        else:
+            raise RuntimeError(f"All CIFAR-10 mirrors failed. Last error: {last_err}")
+
+    print(f"[CIFAR-10] Extracting {tgz_path} -> {data_dir} ...")
+    with tarfile.open(tgz_path, "r:gz") as tar:
+        tar.extractall(path=data_dir)
+    print("[CIFAR-10] Ready.")
 
 
 CIFAR10_CLASSES: Tuple[str, ...] = (
@@ -117,6 +192,8 @@ def get_train_val_test_loaders(
     Returns:
         Dictionary with keys ``"train"``, ``"val"``, and ``"test"``.
     """
+    if download:
+        ensure_cifar10_downloaded(data_dir)
     train_tf, eval_tf = get_transforms()
 
     full_train_aug = datasets.CIFAR10(
@@ -194,6 +271,8 @@ def get_train_probe_loader(
         Non-shuffled ``DataLoader`` over ``num_samples`` unaugmented training
         images in ``[0, 1]`` pixel space.
     """
+    if download:
+        ensure_cifar10_downloaded(data_dir)
     _, eval_tf = get_transforms()
     full_train_clean = datasets.CIFAR10(
         root=data_dir, train=True, download=download, transform=eval_tf
@@ -244,6 +323,8 @@ def get_first_k_test_loader(
     Returns:
         Non-shuffled ``DataLoader`` over ``test_set[:k]``.
     """
+    if download:
+        ensure_cifar10_downloaded(data_dir)
     _, eval_tf = get_transforms()
     test_set = datasets.CIFAR10(
         root=data_dir, train=False, download=download, transform=eval_tf

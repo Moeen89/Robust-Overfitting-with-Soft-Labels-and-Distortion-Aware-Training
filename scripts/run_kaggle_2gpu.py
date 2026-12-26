@@ -223,11 +223,10 @@ def main() -> None:
     args = parse_args()
     log_dir = os.path.join(args.output_dir, "logs")
 
-    # Pre-download CIFAR-10 once before launching parallel workers to avoid race conditions.
-    print(">>> Pre-fetching CIFAR-10 dataset (avoids parallel download races)...")
-    from torchvision import datasets
-    datasets.CIFAR10(root=args.data_dir, train=True, download=True)
-    datasets.CIFAR10(root=args.data_dir, train=False, download=True)
+    # Pre-download CIFAR-10 once via fast S3 mirrors before launching parallel workers.
+    print(">>> Pre-fetching CIFAR-10 dataset via fast S3 mirrors (avoids parallel download races)...")
+    from src.data import ensure_cifar10_downloaded
+    ensure_cifar10_downloaded(args.data_dir)
 
     if args.stage in {"partA", "all"}:
         # Step A1: Train AT-8 (GPU 0) and AT-4 (GPU 1) in parallel, then Clean (~2 min).
