@@ -1,0 +1,490 @@
+"""Training objectives for Parts A, B, and C of Graded Assignment 2.
+
+Every objective clearly separates:
+1. **Inner maximization** (crafting ``x'`` via PGD-10 with model in ``eval()``
+   mode, no parameter gradients).
+2. **Constant target/weight computation** (reference predictions ``p_ref(x)``,
+   ``p_ref(x')``, and SSIM distortion ``r(x, x')`` computed under
+   ``torch.no_grad()`` so no gradient flows into the reference network or SSIM).
+3. **Outer minimization** (differentiable loss over model parameters ``theta``).
+"""
+
+from __future__ import annotations
+
+from typing import Dict, Literal, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from src.attacks import pgd_linf_attack
+from src.ssim import compute_distortion_r
+
+
+def soft_cross_entropy(logits: torch.Tensor, target_probs: torch.Tensor) -> torch.Tensor:
+    """Compute batch-mean cross-entropy between logits and probability targets.
+
+    .. math::
+        \\mathcal{L}_{\\mathrm{CE}}(z, q) = -\\sum_{k=1}^{K} q_k \\log \\mathrm{softmax}(z)_k
+
+    Args:
+        logits: Predicted unnormalized logits of shape ``(B, K)``.
+        target_probs: Valid probability vectors of shape ``(B, K)`` (rows sum
+            to 1 and are non-negative). Treated as detached targets.
+
+    Returns:
+        Scalar mean cross-entropy loss over the batch.
+    """
+    log_probs = F.log_softmax(logits, dim=1)
+    return -(target_probs.detach() * log_probs).sum(dim=1).mean()
+
+
+def kl_divergence_per_sample(
+    target_probs: torch.Tensor, student_logits: torch.Tensor, eps: float = 1e-8
+) -> torch.Tensor:
+    """Compute per-sample ``D_KL(target_probs || softmax(student_logits))``.
+
+    .. math::
+        D_{\\mathrm{KL}}(q \\,\\|\\, p_\\theta) =
+        \\sum_{k=1}^{K} q_k \\big(\\log(q_k + \\epsilon) - \\log p_{\\theta,k}\\big)
+
+    Args:
+        target_probs: Reference/target probability tensor of shape ``(B, K)``
+            (detached; treated as a constant).
+        student_logits: Unnormalized logits of shape ``(B, K)`` from ``f_theta``.
+        eps: Numerical floor for ``log(q_k)``.
+
+    Returns:
+        1D tensor of shape ``(B,)`` with non-negative KL divergence per sample.
+    """
+    q = target_probs.detach()
+    log_q = torch.log(torch.clamp(q, min=eps))
+    log_p = F.log_softmax(student_logits, dim=1)
+    return (q * (log_q - log_p)).sum(dim=1)
+
+
+# ---------------------------------------------------------------------------
+# Baseline: Clean Training & Standard Adversarial Training (AT-8 / AT-4)
+# ---------------------------------------------------------------------------
+
+
+def clean_training_step(
+    model: nn.Module,
+    x: torch.Tensor,
+    y: torch.Tensor,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Standard empirical risk minimization on clean CIFAR-10 images.
+
+    Args:
+        model: Classifier ``f_theta`` in ``train()`` mode.
+        x: Clean images of shape ``(B, 3, 32, 32)`` in ``[0, 1]``.
+        y: Ground-truth labels of shape ``(B,)``.
+
+    Returns:
+        Tuple ``(loss, metrics_dict)``.
+    """
+    logits = model(x)
+    loss = F.cross_entropy(logits, y)
+    acc = (logits.argmax(dim=1) == y).float().mean().item()
+    return loss, {"loss": loss.item(), "train_acc": acc}
+
+
+def standard_at_step(
+    model: nn.Module,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    eps: float,
+    step_size: float,
+    pgd_steps: int = 10,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Standard Madry et al. (2018) adversarial training step (Eq. 1).
+
+    - **Inner maximization**: PGD-10 with hard label ``y``.
+    - **Outer minimization**: ``L_CE(f_theta(x'), y)`` with ``x'`` treated as a
+      constant (no gradient through PGD steps).
+
+    Args:
+        model: Classifier ``f_theta`` in ``train()`` mode.
+        x: Clean images of shape ``(B, 3, 32, 32)`` in ``[0, 1]``.
+        y: Ground-truth labels of shape ``(B,)``.
+        eps: L-infinity budget (``8/255`` for AT-8, ``4/255`` for AT-4).
+        step_size: PGD step size (``2/255`` for AT-8, ``1/255`` for AT-4).
+        pgd_steps: Number of PGD steps (10).
+
+    Returns:
+        Tuple ``(loss, metrics_dict)`` including batch PGD-10 training accuracy.
+    """
+    x_adv = pgd_linf_attack(
+        model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
+        random_start=True, loss_type="ce"
+    )
+    logits_adv = model(x_adv)
+    loss = F.cross_entropy(logits_adv, y)
+    adv_acc = (logits_adv.argmax(dim=1) == y).float().mean().item()
+    return loss, {"loss": loss.item(), "train_pgd10_acc": adv_acc}
+
+
+# ---------------------------------------------------------------------------
+# Part A: Soft Labels from a Reference Network (Soft-4, Soft-8)
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def build_part_a_soft_labels(
+    ref_model: nn.Module,
+    x_adv: torch.Tensor,
+    y: torch.Tensor,
+    num_classes: int = 10,
+    lam: float = 0.6,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Build Part A convex-combination soft labels from a fixed reference model.
+
+    .. math::
+        \\tilde{y}(x', y) = (1 - \\lambda)\\, e_y + \\lambda\\, p_{\\mathrm{ref}}(x')
+
+    where :math:`p_{\\mathrm{ref}}(x') = \\mathrm{softmax}(f_{\\theta_{\\mathrm{ref}}}(x') / T)`.
+    Because :math:`e_y \\in \\Delta^{K-1}`, :math:`p_{\\mathrm{ref}}(x') \\in \\Delta^{K-1}`,
+    and :math:`\\lambda \\in [0, 1]`, :math:`\\tilde{y}(x', y)` is guaranteed to
+    be a valid probability vector. Evaluated inside ``torch.no_grad()`` so both
+    ``x'`` and ``f_{\\theta_ref}`` are treated as constants.
+
+    Args:
+        ref_model: Fixed pretrained reference classifier in ``eval()`` mode.
+        x_adv: Adversarial images ``x'`` of shape ``(B, 3, 32, 32)``.
+        y: Ground-truth integer labels of shape ``(B,)``.
+        num_classes: Number of classes ``K`` (10).
+        lam: Mixing weight on ``p_ref(x')`` in ``[0, 1]`` (default 0.6).
+        temperature: Softmax temperature ``T`` (default 1.0).
+
+    Returns:
+        Detached soft-label probability tensor of shape ``(B, K)``.
+    """
+    one_hot = F.one_hot(y, num_classes=num_classes).float()
+    ref_logits = ref_model(x_adv)
+    p_ref = F.softmax(ref_logits / temperature, dim=1)
+    return (1.0 - lam) * one_hot + lam * p_ref
+
+
+def part_a_soft_label_step(
+    model: nn.Module,
+    ref_model: nn.Module,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    eps: float,
+    step_size: float,
+    pgd_steps: int = 10,
+    lam: float = 0.6,
+    temperature: float = 1.0,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Training step for Part A soft-label adversarial training (Soft-4 / Soft-8).
+
+    - **Inner maximization** (uses hard label ``y``):
+      ``x' = argmax_{||x' - x||_inf <= eps} L_CE(f_theta(x'), y)``
+      The adversary attacks the true label ``y`` to maintain full attack strength.
+    - **Constants (no gradient)**: ``x'``, ``theta_ref``, ``p_ref(x')``, and the
+      constructed soft label ``y_tilde(x', y)``.
+    - **Outer minimization** (uses soft label ``y_tilde(x', y)``):
+      ``min_theta E[ L_CE(f_theta(x'), stopgrad(y_tilde(x', y))) ]``
+
+    Args:
+        model: Student classifier ``f_theta`` in ``train()`` mode.
+        ref_model: Fixed reference network ``f_{theta_ref}`` in ``eval()`` mode.
+        x: Clean images of shape ``(B, 3, 32, 32)`` in ``[0, 1]``.
+        y: Ground-truth labels of shape ``(B,)``.
+        eps: L-infinity budget (``8/255``).
+        step_size: PGD step size (``2/255``).
+        pgd_steps: Number of PGD steps (10).
+        lam: Weight on ``p_ref(x')`` in the soft label.
+        temperature: Softmax temperature on reference logits.
+
+    Returns:
+        Tuple ``(loss, metrics_dict)``.
+    """
+    x_adv = pgd_linf_attack(
+        model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
+        random_start=True, loss_type="ce"
+    )
+    soft_targets = build_part_a_soft_labels(
+        ref_model, x_adv, y, num_classes=10, lam=lam, temperature=temperature
+    )
+    logits_adv = model(x_adv)
+    loss = soft_cross_entropy(logits_adv, soft_targets)
+    adv_acc = (logits_adv.argmax(dim=1) == y).float().mean().item()
+    return loss, {"loss": loss.item(), "train_pgd10_acc": adv_acc}
+
+
+# ---------------------------------------------------------------------------
+# Part B: Distortion-Aware Labels (Label-r, Label-c) — TRADES-inspired
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def build_part_b_distortion_labels(
+    ref_model: nn.Module,
+    x: torch.Tensor,
+    x_adv: torch.Tensor,
+    r: torch.Tensor,
+    mode: Literal["two_way", "three_way", "derivative_gated"] = "two_way",
+    y: Optional[torch.Tensor] = None,
+    lam: float = 0.6,
+    num_classes: int = 10,
+    eps_num: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build Part B distortion-aware soft labels on the probability simplex.
+
+    Supports three formulations selectable via ``mode``:
+
+    1. ``"two_way"`` (simple TRADES-style interpolation):
+       .. math::
+           q_r(x, x') = (1 - r)\\, p_{\\mathrm{ref}}(x) + r\\, p_{\\mathrm{ref}}(x')
+
+    2. ``"three_way"`` (3-Way B — blends ``e_y``, ``p_ref(x)``, and ``p_ref(x')``):
+       .. math::
+           q_r(x, x', y) = (1 - r)\\big((1 - \\lambda)e_y + \\lambda\\, p_{\\mathrm{ref}}(x)\\big)
+                           + r\\, p_{\\mathrm{ref}}(x')
+
+    3. ``"derivative_gated"`` (perceptual Lipschitz derivative-gated 3-Way B):
+       Let :math:`\\delta_2 = \\tfrac{1}{2}\\|p_{\\mathrm{ref}}(x) - p_{\\mathrm{ref}}(x')\\|_1 \\in [0, 1]`
+       and :math:`\\tilde{r} = r \\exp(-\\delta_2 / (r + \\epsilon)) \\in [0, r] \\subseteq [0, 1]`.
+       When the reference's prediction shifts sharply despite tiny visible
+       distortion (:math:`\\delta_2 / r \\gg 1`, i.e., a transfer fool),
+       :math:`\\tilde{r} \\to 0` suppresses :math:`p_{\\mathrm{ref}}(x')`:
+       .. math::
+           q_r(x, x', y) = (1 - \\tilde{r})\\big((1 - \\lambda)e_y + \\lambda\\, p_{\\mathrm{ref}}(x)\\big)
+                           + \\tilde{r}\\, p_{\\mathrm{ref}}(x')
+
+    Validity proof:
+        In all three modes, every component (``e_y``, ``p_ref(x)``,
+        ``p_ref(x')``) lies in ``Delta^{K-1}`` and all convex mixing weights are
+        non-negative and sum strictly to 1, guaranteeing ``q_r in Delta^{K-1}``.
+
+    Args:
+        ref_model: Fixed reference network in ``eval()`` mode.
+        x: Clean images of shape ``(B, 3, 32, 32)``.
+        x_adv: Adversarial images of shape ``(B, 3, 32, 32)``.
+        r: Per-sample (or constant ``r_bar``) distortion tensor of shape ``(B,)``
+            in ``[0, 1]``.
+        mode: Formulation name (``"two_way"``, ``"three_way"``, or
+            ``"derivative_gated"``).
+        y: Ground-truth integer labels of shape ``(B,)`` (required for
+            ``"three_way"`` and ``"derivative_gated"``).
+        lam: Mixing weight on ``p_ref(x)`` vs. ``e_y`` (default 0.6).
+        num_classes: Number of classes ``K`` (10).
+        eps_num: Numerical stabilizer in ``delta_2 / (r + eps_num)``.
+
+    Returns:
+        Tuple ``(q_r, r_eff)`` where ``q_r`` is a detached probability tensor of
+        shape ``(B, K)`` and ``r_eff`` is the effective weight on
+        ``p_ref(x')`` of shape ``(B,)``.
+    """
+    p_ref_clean = F.softmax(ref_model(x), dim=1)
+    p_ref_adv = F.softmax(ref_model(x_adv), dim=1)
+    r_vec = r.detach().float()
+
+    if mode == "two_way":
+        r_eff = r_vec
+        r_col = r_eff.view(-1, 1)
+        q_r = (1.0 - r_col) * p_ref_clean + r_col * p_ref_adv
+        return q_r, r_eff
+
+    if y is None:
+        raise ValueError(f"mode={mode!r} requires ground-truth labels y.")
+
+    one_hot = F.one_hot(y, num_classes=num_classes).float()
+    clean_blend = (1.0 - lam) * one_hot + lam * p_ref_clean
+
+    if mode == "three_way":
+        r_eff = r_vec
+    elif mode == "derivative_gated":
+        delta_2 = 0.5 * (p_ref_clean - p_ref_adv).abs().sum(dim=1)
+        exponent = torch.clamp(-delta_2 / (r_vec + eps_num), min=-50.0, max=0.0)
+        r_eff = r_vec * torch.exp(exponent)
+    else:
+        raise ValueError(f"Unknown Part B mode: {mode!r}")
+
+    r_col = r_eff.view(-1, 1)
+    q_r = (1.0 - r_col) * clean_blend + r_col * p_ref_adv
+    return q_r, r_eff
+
+
+def part_b_distortion_label_step(
+    model: nn.Module,
+    ref_model: nn.Module,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    c: float,
+    eps: float,
+    step_size: float,
+    pgd_steps: int = 10,
+    beta: float = 4.0,
+    part_b_mode: Literal["two_way", "three_way", "derivative_gated"] = "two_way",
+    soft_lambda: float = 0.6,
+    constant_r: float | None = None,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Training step for Part B distortion-aware labels (Label-r / Label-c).
+
+    Inspired by TRADES (Zhang et al., 2019), separates clean classification from
+    robustness regularization while replacing the self-distillation target
+    ``p_theta(x)`` with the distortion-aware label ``q_r`` built by
+    :func:`build_part_b_distortion_labels`:
+
+    - **Inner maximization** (TRADES KL objective):
+      ``x' = argmax_{||x' - x||_inf <= eps} D_KL(stopgrad(p_theta(x)) || p_theta(x'))``
+    - **Constants (no gradient)**: ``x'``, ``r(x, x')`` (or constant ``r_bar``),
+      ``p_ref(x)``, ``p_ref(x')``, ``delta_2``, ``r_eff``, and ``q_r``.
+    - **Outer minimization** (normalized TRADES trade-off):
+      ``min_theta (1 / (1 + beta)) L_CE(f_theta(x), e_y) + (beta / (1 + beta)) D_KL(q_r || p_theta(x'))``
+
+    Args:
+        model: Student classifier ``f_theta`` in ``train()`` mode.
+        ref_model: Fixed reference network chosen from Part A in ``eval()`` mode.
+        x: Clean images of shape ``(B, 3, 32, 32)`` in ``[0, 1]``.
+        y: Ground-truth labels of shape ``(B,)``.
+        c: Fixed 95th-percentile SSIM normalization constant.
+        eps: L-infinity budget (``8/255``).
+        step_size: PGD step size (``2/255``).
+        pgd_steps: Number of PGD steps (10).
+        beta: Robustness-to-clean trade-off ratio (default 4.0 -> 0.2 clean / 0.8 robust).
+        part_b_mode: Label construction variant (``"two_way"``, ``"three_way"``,
+            or ``"derivative_gated"``).
+        soft_lambda: Mixing weight on ``p_ref(x)`` vs. ``e_y`` for 3-way modes.
+        constant_r: If provided (``Label-c`` control), use this constant scalar
+            ``r_bar`` instead of per-sample ``r(x, x')``.
+
+    Returns:
+        Tuple ``(loss, metrics_dict)``.
+    """
+    x_adv = pgd_linf_attack(
+        model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
+        random_start=True, loss_type="kl"
+    )
+    if constant_r is not None:
+        r = torch.full((x.size(0),), float(constant_r), device=x.device, dtype=torch.float32)
+    else:
+        r, _ = compute_distortion_r(x, x_adv, c=c)
+
+    q_r, r_eff = build_part_b_distortion_labels(
+        ref_model,
+        x,
+        x_adv,
+        r,
+        mode=part_b_mode,
+        y=y,
+        lam=soft_lambda,
+    )
+
+    logits_clean = model(x)
+    logits_adv = model(x_adv)
+
+    loss_clean = F.cross_entropy(logits_clean, y)
+    loss_robust = kl_divergence_per_sample(q_r, logits_adv).mean()
+
+    w_clean = 1.0 / (1.0 + beta)
+    w_robust = beta / (1.0 + beta)
+    loss = w_clean * loss_clean + w_robust * loss_robust
+
+    adv_acc = (logits_adv.argmax(dim=1) == y).float().mean().item()
+    return loss, {
+        "loss": loss.item(),
+        "loss_clean": loss_clean.item(),
+        "loss_robust": loss_robust.item(),
+        "mean_r": r.mean().item(),
+        "mean_r_eff": r_eff.mean().item(),
+        "train_pgd10_acc": adv_acc,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Part C: Distortion-Aware Loss (Loss-r, Loss-c) — MART-inspired
+# ---------------------------------------------------------------------------
+
+
+def part_c_distortion_loss_step(
+    model: nn.Module,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    c: float,
+    eps: float,
+    step_size: float,
+    pgd_steps: int = 10,
+    w_min: float = 0.35,
+    kl_lambda: float = 3.0,
+    constant_r: float | None = None,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Training step for Part C distortion-aware loss (Loss-r / Loss-c).
+
+    Keeps the hard label ``e_y`` and uses NO reference network. Inspired by MART
+    (Wang et al., 2020), replaces MART's clean-misclassification weight with a
+    distortion-aware weight derived from ``r = r(x, x') in [0, 1]``:
+
+    .. math::
+        w(r) = w_{\\min} + (1 - w_{\\min})(1 - r) \\in [w_{\\min}, 1]
+
+    .. math::
+        \\mathcal{L}_{\\mathrm{Loss\\text{-}r}}(\\theta) =
+        \\mathbb{E}\\Big[
+            w(r)\\,\\mathcal{L}_{\\mathrm{CE}}(f_\\theta(x'), y)
+            + (1 - w(r))\\,\\mathcal{L}_{\\mathrm{CE}}(f_\\theta(x), y)
+            + \\lambda\\,(1 - r)\\,D_{\\mathrm{KL}}(\\mathrm{stopgrad}(p_\\theta(x)) \\,\\|\\, p_\\theta(x'))
+        \\Big]
+
+    Safeguards against failure modes of downweighting distorted samples:
+        1. **Positive floor ``w_min > 0``**: Prevents complete gradient vanishing
+           on the top-5% most-distorted samples (where ``r = 1``), avoiding blind
+           spots against high-distortion attacks.
+        2. **Convex clean fallback ``(1 - w(r)) L_CE(f_theta(x), y)``**: Keeps
+           total cross-entropy weight fixed at 1 per sample, preserving gradient
+           scale and anchoring clean semantics when ``x'`` is heavily distorted.
+        3. **Detached ``r`` and ``p_theta(x)``**: Prevents the optimizer from
+           gaming SSIM or pulling clean predictions toward corrupted adversarial
+           outputs, while standard hard-label PGD-10 maintains full attack strength.
+
+    Args:
+        model: Classifier ``f_theta`` in ``train()`` mode.
+        x: Clean images of shape ``(B, 3, 32, 32)`` in ``[0, 1]``.
+        y: Ground-truth labels of shape ``(B,)``.
+        c: Fixed 95th-percentile SSIM normalization constant.
+        eps: L-infinity budget (``8/255``).
+        step_size: PGD step size (``2/255``).
+        pgd_steps: Number of PGD steps (10).
+        w_min: Minimum weight floor on adversarial CE when ``r = 1`` (default 0.35).
+        kl_lambda: Coefficient on distortion-gated KL consistency (default 3.0).
+        constant_r: If provided (``Loss-c`` control), replace per-sample ``r``
+            with constant ``r_bar``.
+
+    Returns:
+        Tuple ``(loss, metrics_dict)``.
+    """
+    x_adv = pgd_linf_attack(
+        model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
+        random_start=True, loss_type="ce"
+    )
+    if constant_r is not None:
+        r = torch.full((x.size(0),), float(constant_r), device=x.device, dtype=torch.float32)
+    else:
+        r, _ = compute_distortion_r(x, x_adv, c=c)
+    r = r.detach()
+
+    logits_clean = model(x)
+    logits_adv = model(x_adv)
+
+    ce_adv = F.cross_entropy(logits_adv, y, reduction="none")
+    ce_clean = F.cross_entropy(logits_clean, y, reduction="none")
+
+    w_r = w_min + (1.0 - w_min) * (1.0 - r)
+    p_clean = F.softmax(logits_clean.detach(), dim=1)
+    kl_vec = kl_divergence_per_sample(p_clean, logits_adv)
+
+    per_sample_loss = w_r * ce_adv + (1.0 - w_r) * ce_clean + kl_lambda * (1.0 - r) * kl_vec
+    loss = per_sample_loss.mean()
+
+    adv_acc = (logits_adv.argmax(dim=1) == y).float().mean().item()
+    return loss, {
+        "loss": loss.item(),
+        "ce_adv": ce_adv.mean().item(),
+        "ce_clean": ce_clean.mean().item(),
+        "kl": kl_vec.mean().item(),
+        "mean_r": r.mean().item(),
+        "train_pgd10_acc": adv_acc,
+    }
