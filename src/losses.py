@@ -339,15 +339,15 @@ def part_b_distortion_label_step(
     eps: float,
     step_size: float,
     pgd_steps: int = 10,
-    beta: float = 4.0,
-    part_b_mode: Literal["two_way", "three_way", "derivative_gated"] = "two_way",
+    beta: float = 6.0,
+    part_b_mode: Literal["two_way", "three_way", "derivative_gated"] = "three_way",
     soft_lambda: float = 0.6,
     constant_r: float | None = None,
     use_amp: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Training step for Part B distortion-aware labels (Label-r / Label-c).
 
-    Inspired by TRADES (Zhang et al., 2019), separates clean classification from
+    Follows TRADES (Zhang et al., 2019), separating clean classification from
     robustness regularization while replacing the self-distillation target
     ``p_theta(x)`` with the distortion-aware label ``q_r`` built by
     :func:`build_part_b_distortion_labels`:
@@ -356,8 +356,8 @@ def part_b_distortion_label_step(
       ``x' = argmax_{||x' - x||_inf <= eps} D_KL(stopgrad(p_theta(x)) || p_theta(x'))``
     - **Constants (no gradient)**: ``x'``, ``r(x, x')`` (or constant ``r_bar``),
       ``p_ref(x)``, ``p_ref(x')``, ``delta_2``, ``r_eff``, and ``q_r``.
-    - **Outer minimization** (normalized TRADES trade-off):
-      ``min_theta (1 / (1 + beta)) L_CE(f_theta(x), e_y) + (beta / (1 + beta)) D_KL(q_r || p_theta(x'))``
+    - **Outer minimization** (standard unnormalized TRADES trade-off, ``beta=6.0``):
+      ``min_theta L_CE(f_theta(x), e_y) + beta * D_KL(stopgrad(q_r) || p_theta(x'))``
 
     Args:
         model: Student classifier ``f_theta`` in ``train()`` mode.
@@ -368,12 +368,13 @@ def part_b_distortion_label_step(
         eps: L-infinity budget (``8/255``).
         step_size: PGD step size (``2/255``).
         pgd_steps: Number of PGD steps (10).
-        beta: Robustness-to-clean trade-off ratio (default 4.0 -> 0.2 clean / 0.8 robust).
+        beta: TRADES robustness trade-off coefficient (default 6.0).
         part_b_mode: Label construction variant (``"two_way"``, ``"three_way"``,
             or ``"derivative_gated"``).
         soft_lambda: Mixing weight on ``p_ref(x)`` vs. ``e_y`` for 3-way modes.
         constant_r: If provided (``Label-c`` control), use this constant scalar
             ``r_bar`` instead of per-sample ``r(x, x')``.
+        use_amp: If True and on CUDA, use FP16 autocast for convolutions.
 
     Returns:
         Tuple ``(loss, metrics_dict)``.
@@ -408,9 +409,7 @@ def part_b_distortion_label_step(
     loss_clean = F.cross_entropy(logits_clean_f, y)
     loss_robust = kl_divergence_per_sample(q_r, logits_adv_f).mean()
 
-    w_clean = 1.0 / (1.0 + beta)
-    w_robust = beta / (1.0 + beta)
-    loss = w_clean * loss_clean + w_robust * loss_robust
+    loss = loss_clean + beta * loss_robust
 
     adv_acc = (logits_adv_f.argmax(dim=1) == y).float().mean().item()
     return loss, {
@@ -424,7 +423,7 @@ def part_b_distortion_label_step(
 
 
 # ---------------------------------------------------------------------------
-# Part C: Distortion-Aware Loss (Loss-r, Loss-c) — MART-inspired
+# Part C: Distortion-Aware Loss (Loss-r, Loss-c) — Full Distortion-Aware MART
 # ---------------------------------------------------------------------------
 
 
@@ -436,16 +435,21 @@ def part_c_distortion_loss_step(
     eps: float,
     step_size: float,
     pgd_steps: int = 10,
-    w_min: float = 0.35,
-    kl_lambda: float = 3.0,
+    w_min: float = 0.5,
+    kl_lambda: float = 8.0,
     constant_r: float | None = None,
     use_amp: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Training step for Part C distortion-aware loss (Loss-r / Loss-c).
 
-    Keeps the hard label ``e_y`` and uses NO reference network. Inspired by MART
-    (Wang et al., 2020), replaces MART's clean-misclassification weight with a
-    distortion-aware weight derived from ``r = r(x, x') in [0, 1]``:
+    Keeps the hard label ``e_y`` and uses NO reference network. Extends the full
+    MART objective (Wang et al., 2020) — Boosted Cross-Entropy (``BCE``) plus
+    misclassification-weighted KL inconsistency ``(1 - p_theta(x)_y) * KL`` —
+    with per-sample SSIM distortion ``r = r(x, x') in [0, 1]``:
+
+    .. math::
+        \\mathrm{BCE}(p_\\theta(x'), y) = -\\log p_\\theta(x')_y
+        - \\log\\!\\Big(1 - \\max_{k \\neq y} p_\\theta(x')_k\\Big)
 
     .. math::
         w(r) = w_{\\min} + (1 - w_{\\min})(1 - r) \\in [w_{\\min}, 1]
@@ -453,21 +457,21 @@ def part_c_distortion_loss_step(
     .. math::
         \\mathcal{L}_{\\mathrm{Loss\\text{-}r}}(\\theta) =
         \\mathbb{E}\\Big[
-            w(r)\\,\\mathcal{L}_{\\mathrm{CE}}(f_\\theta(x'), y)
-            + (1 - w(r))\\,\\mathcal{L}_{\\mathrm{CE}}(f_\\theta(x), y)
-            + \\lambda\\,(1 - r)\\,D_{\\mathrm{KL}}(\\mathrm{stopgrad}(p_\\theta(x)) \\,\\|\\, p_\\theta(x'))
+            w(r)\\,\\mathrm{BCE}(p_\\theta(x'), y)
+            + \\lambda\\,(1 - r)\\,\\mathrm{KL}(p_\\theta(x) \\,\\|\\, p_\\theta(x'))
+              \\cdot \\big(1 - p_\\theta(x)_y\\big)
         \\Big]
 
-    Safeguards against failure modes of downweighting distorted samples:
-        1. **Positive floor ``w_min > 0``**: Prevents complete gradient vanishing
-           on the top-5% most-distorted samples (where ``r = 1``), avoiding blind
-           spots against high-distortion attacks.
-        2. **Convex clean fallback ``(1 - w(r)) L_CE(f_theta(x), y)``**: Keeps
-           total cross-entropy weight fixed at 1 per sample, preserving gradient
-           scale and anchoring clean semantics when ``x'`` is heavily distorted.
-        3. **Detached ``r`` and ``p_theta(x)``**: Prevents the optimizer from
-           gaming SSIM or pulling clean predictions toward corrupted adversarial
-           outputs, while standard hard-label PGD-10 maintains full attack strength.
+    Safeguards against failure modes of downweighting visibly distorted samples:
+        1. **Positive floor ``w_min > 0`` (default 0.5)**: Prevents complete
+           gradient vanishing on the top-5% most-distorted samples (``r = 1``),
+           avoiding blind spots against high-distortion attacks while relaxing
+           BCE memorization pressure by half.
+        2. **BCE stability offset ``1.0001 - max_wrong_prob``**: Matches
+           official MART to keep ``log(1 - max_{k != y} p_k)`` finite with
+           non-zero gradients even when a wrong class approaches probability 1.
+        3. **Detached ``r`` and standard hard-label PGD-10 inner max**: Prevents
+           optimization or the adversary from gaming SSIM distortion ``r``.
 
     Args:
         model: Classifier ``f_theta`` in ``train()`` mode.
@@ -477,10 +481,11 @@ def part_c_distortion_loss_step(
         eps: L-infinity budget (``8/255``).
         step_size: PGD step size (``2/255``).
         pgd_steps: Number of PGD steps (10).
-        w_min: Minimum weight floor on adversarial CE when ``r = 1`` (default 0.35).
-        kl_lambda: Coefficient on distortion-gated KL consistency (default 3.0).
+        w_min: Minimum weight floor on adversarial BCE when ``r = 1`` (default 0.5).
+        kl_lambda: Coefficient on distortion-gated MART inconsistency (default 8.0).
         constant_r: If provided (``Loss-c`` control), replace per-sample ``r``
             with constant ``r_bar``.
+        use_amp: If True and on CUDA, use FP16 autocast for convolutions.
 
     Returns:
         Tuple ``(loss, metrics_dict)``.
@@ -502,21 +507,31 @@ def part_c_distortion_loss_step(
 
     logits_clean_f = logits_clean.float()
     logits_adv_f = logits_adv.float()
+
+    # Term 1: MART Boosted Cross-Entropy (BCE) on x_adv
+    batch_idx = torch.arange(y.size(0), device=y.device)
+    adv_probs = F.softmax(logits_adv_f, dim=1)
+    top2 = torch.argsort(adv_probs, dim=1)[:, -2:]
+    max_wrong_cls = torch.where(top2[:, -1] == y, top2[:, -2], top2[:, -1])
+    max_wrong_prob = adv_probs[batch_idx, max_wrong_cls]
     ce_adv = F.cross_entropy(logits_adv_f, y, reduction="none")
-    ce_clean = F.cross_entropy(logits_clean_f, y, reduction="none")
+    bce_adv = ce_adv - torch.log(torch.clamp(1.0001 - max_wrong_prob, min=1e-4))
+
+    # Term 2: MART misclassification-weighted KL inconsistency KL(p(x) || p(x')) * (1 - p(x)_y)
+    nat_probs = F.softmax(logits_clean_f, dim=1)
+    true_probs = nat_probs[batch_idx, y]
+    log_nat = torch.log(torch.clamp(nat_probs, min=1e-8))
+    log_adv = F.log_softmax(logits_adv_f, dim=1)
+    kl_vec = (nat_probs * (log_nat - log_adv)).sum(dim=1)
 
     w_r = w_min + (1.0 - w_min) * (1.0 - r)
-    p_clean = F.softmax(logits_clean_f.detach(), dim=1)
-    kl_vec = kl_divergence_per_sample(p_clean, logits_adv_f)
-
-    per_sample_loss = w_r * ce_adv + (1.0 - w_r) * ce_clean + kl_lambda * (1.0 - r) * kl_vec
+    per_sample_loss = w_r * bce_adv + kl_lambda * (1.0 - r) * kl_vec * (1.0 - true_probs)
     loss = per_sample_loss.mean()
 
     adv_acc = (logits_adv_f.argmax(dim=1) == y).float().mean().item()
     return loss, {
         "loss": loss.item(),
-        "ce_adv": ce_adv.mean().item(),
-        "ce_clean": ce_clean.mean().item(),
+        "bce_adv": bce_adv.mean().item(),
         "kl": kl_vec.mean().item(),
         "mean_r": r.mean().item(),
         "train_pgd10_acc": adv_acc,

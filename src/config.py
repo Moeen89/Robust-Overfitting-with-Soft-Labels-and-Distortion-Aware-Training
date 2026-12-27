@@ -67,11 +67,13 @@ class TrainConfig:
         device: PyTorch device string (e.g., ``"cuda:0"``, ``"cpu"``).
         soft_lambda: Weight on reference prediction in Part A soft labels.
         soft_temp: Softmax temperature for reference logits in Part A.
-        label_beta: Trade-off weight for robust KL term in Part B (normalized).
+        label_beta: TRADES robustness coefficient ``beta`` in Part B (unnormalized
+            ``CE(clean) + beta * KL(q_r || p_adv)``, default 6.0).
         part_b_mode: Part B soft-label formulation (``"two_way"``,
             ``"three_way"``, or ``"derivative_gated"``).
-        loss_w_min: Minimum adversarial CE weight floor in Part C.
-        loss_kl_lambda: Weight on distortion-gated KL consistency in Part C.
+        part_b_normalized: Legacy flag (False = standard unnormalized TRADES scale).
+        loss_w_min: Minimum adversarial BCE weight floor in Part C (default 0.5).
+        loss_kl_lambda: Weight on distortion-gated MART inconsistency in Part C (default 8.0).
         ref_checkpoint: Optional path to a fixed reference network checkpoint.
         ssim_stats_path: Optional path to JSON containing fixed ``c`` and ``r_bar``.
         use_constant_r: If True, use constant ``r_bar`` (control models).
@@ -99,10 +101,11 @@ class TrainConfig:
     device: str = "cuda:0"
     soft_lambda: float = 0.6
     soft_temp: float = 1.0
-    label_beta: float = 4.0
-    part_b_mode: str = "two_way"
-    loss_w_min: float = 0.35
-    loss_kl_lambda: float = 3.0
+    label_beta: float = 6.0
+    part_b_mode: str = "three_way"
+    part_b_normalized: bool = False
+    loss_w_min: float = 0.5
+    loss_kl_lambda: float = 8.0
     ref_checkpoint: str | None = None
     ssim_stats_path: str | None = None
     use_constant_r: bool = False

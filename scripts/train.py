@@ -43,17 +43,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ssim-stats", type=str, default=None, help="Path to ssim_stats.json.")
     parser.add_argument("--soft-lambda", type=float, default=0.6, help="Part A/B mixing weight on p_ref.")
     parser.add_argument("--soft-temp", type=float, default=1.0, help="Part A reference softmax temperature.")
-    parser.add_argument("--label-beta", type=float, default=4.0, help="Part B TRADES-style robustness ratio.")
+    parser.add_argument("--label-beta", type=float, default=6.0, help="Part B unnormalized TRADES beta (default 6.0).")
     parser.add_argument(
         "--part-b-mode",
         type=str,
-        default="two_way",
+        default="three_way",
         choices=["two_way", "three_way", "derivative_gated"],
         help="Part B soft-label formulation: two_way, three_way, or derivative_gated.",
     )
     parser.add_argument("--run-name", type=str, default=None, help="Optional output folder override (defaults to --model).")
-    parser.add_argument("--loss-w-min", type=float, default=0.35, help="Part C minimum adversarial CE weight floor.")
-    parser.add_argument("--loss-kl-lambda", type=float, default=3.0, help="Part C distortion-gated KL weight.")
+    parser.add_argument("--loss-w-min", type=float, default=0.5, help="Part C minimum adversarial BCE weight floor.")
+    parser.add_argument("--loss-kl-lambda", type=float, default=8.0, help="Part C distortion-gated MART inconsistency weight.")
     parser.add_argument("--no-amp", action="store_true", help="Disable FP16 AMP + channels_last on CUDA.")
     parser.add_argument("--force", action="store_true", help="Retrain even if final.pt already exists.")
     return parser.parse_args()
