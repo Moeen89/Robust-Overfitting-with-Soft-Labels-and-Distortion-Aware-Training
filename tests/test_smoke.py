@@ -89,7 +89,7 @@ def run_all_tests() -> None:
     assert y_soft_a.min().item() >= 0.0
     assert torch.allclose(y_soft_a.sum(dim=1), torch.ones(4, device=device), atol=1e-5)
 
-    for mode in ("two_way", "three_way", "derivative_gated"):
+    for mode in ("anchored", "two_way", "three_way", "derivative_gated"):
         for r_test in (r, torch.zeros_like(r), torch.ones_like(r)):
             q_b, r_eff = build_part_b_distortion_labels(
                 ref_model, x, x_adv, r_test, mode=mode, y=y, lam=0.6, use_amp=use_amp
@@ -104,10 +104,10 @@ def run_all_tests() -> None:
         ("Clean", lambda: clean_training_step(model, x, y, use_amp=use_amp)),
         ("AT-8", lambda: standard_at_step(model, x, y, eps=EPS_8, step_size=STEP_2, pgd_steps=2, use_amp=use_amp)),
         ("Soft-4", lambda: part_a_soft_label_step(model, ref_model, x, y, eps=EPS_8, step_size=STEP_2, pgd_steps=2, use_amp=use_amp)),
-        ("Label-r-2way", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="two_way", use_amp=use_amp)),
+        ("Label-r-anch", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="anchored", use_amp=use_amp)),
+        ("Label-c-anch", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="anchored", constant_r=0.5, use_amp=use_amp)),
         ("Label-r-3way", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="three_way", use_amp=use_amp)),
         ("Label-r-deriv", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="derivative_gated", use_amp=use_amp)),
-        ("Label-c-deriv", lambda: part_b_distortion_label_step(model, ref_model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, part_b_mode="derivative_gated", constant_r=0.5, use_amp=use_amp)),
         ("Loss-r", lambda: part_c_distortion_loss_step(model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, use_amp=use_amp)),
         ("Loss-c", lambda: part_c_distortion_loss_step(model, x, y, c=0.05, eps=EPS_8, step_size=STEP_2, pgd_steps=2, constant_r=0.5, use_amp=use_amp)),
     ]

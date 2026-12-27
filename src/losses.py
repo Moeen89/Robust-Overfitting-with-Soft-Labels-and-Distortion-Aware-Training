@@ -244,7 +244,7 @@ def build_part_b_distortion_labels(
     x: torch.Tensor,
     x_adv: torch.Tensor,
     r: torch.Tensor,
-    mode: Literal["two_way", "three_way", "derivative_gated"] = "two_way",
+    mode: Literal["anchored", "two_way", "three_way", "derivative_gated"] = "anchored",
     y: Optional[torch.Tensor] = None,
     lam: float = 0.6,
     num_classes: int = 10,
@@ -253,29 +253,34 @@ def build_part_b_distortion_labels(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Build Part B distortion-aware soft labels on the probability simplex.
 
-    Supports three formulations selectable via ``mode``:
+    Supports four formulations selectable via ``mode``:
 
-    1. ``"two_way"`` (simple TRADES-style interpolation):
+    1. ``"anchored"`` *(default — ground-truth anchored distortion blend)*:
+       .. math::
+           q_r(x, x', y) = (1 - \\lambda)\\,e_y
+           + \\lambda\\Big((1 - r)\\, p_{\\mathrm{ref}}(x) + r\\, p_{\\mathrm{ref}}(x')\\Big)
+       Reduces to the Part A soft label at ``r = 1`` and shifts to the cleaner
+       reference prediction ``p_ref(x)`` as ``r -> 0``, while always keeping
+       ``(1 - lam) e_y`` to guard against reference misclassifications.
+
+    2. ``"two_way"``:
        .. math::
            q_r(x, x') = (1 - r)\\, p_{\\mathrm{ref}}(x) + r\\, p_{\\mathrm{ref}}(x')
 
-    2. ``"three_way"`` (3-Way B — blends ``e_y``, ``p_ref(x)``, and ``p_ref(x')``):
+    3. ``"three_way"``:
        .. math::
            q_r(x, x', y) = (1 - r)\\big((1 - \\lambda)e_y + \\lambda\\, p_{\\mathrm{ref}}(x)\\big)
                            + r\\, p_{\\mathrm{ref}}(x')
 
-    3. ``"derivative_gated"`` (perceptual Lipschitz derivative-gated 3-Way B):
-       Let :math:`\\delta_2 = \\tfrac{1}{2}\\|p_{\\mathrm{ref}}(x) - p_{\\mathrm{ref}}(x')\\|_1 \\in [0, 1]`
-       and :math:`\\tilde{r} = r \\exp(-\\delta_2 / (r + \\epsilon)) \\in [0, r] \\subseteq [0, 1]`.
-       When the reference's prediction shifts sharply despite tiny visible
-       distortion (:math:`\\delta_2 / r \\gg 1`, i.e., a transfer fool),
-       :math:`\\tilde{r} \\to 0` suppresses :math:`p_{\\mathrm{ref}}(x')`:
+    4. ``"derivative_gated"`` (perceptual Lipschitz derivative-gated 3-Way B):
+       With :math:`\\delta_2 = \\tfrac{1}{2}\\|p_{\\mathrm{ref}}(x) - p_{\\mathrm{ref}}(x')\\|_1`
+       and :math:`\\tilde{r} = r \\exp(-\\delta_2 / (r + \\epsilon)) \\in [0, r]`:
        .. math::
            q_r(x, x', y) = (1 - \\tilde{r})\\big((1 - \\lambda)e_y + \\lambda\\, p_{\\mathrm{ref}}(x)\\big)
                            + \\tilde{r}\\, p_{\\mathrm{ref}}(x')
 
     Validity proof:
-        In all three modes, every component (``e_y``, ``p_ref(x)``,
+        In all four modes, every component (``e_y``, ``p_ref(x)``,
         ``p_ref(x')``) lies in ``Delta^{K-1}`` and all convex mixing weights are
         non-negative and sum strictly to 1, guaranteeing ``q_r in Delta^{K-1}``.
 
@@ -285,13 +290,13 @@ def build_part_b_distortion_labels(
         x_adv: Adversarial images of shape ``(B, 3, 32, 32)``.
         r: Per-sample (or constant ``r_bar``) distortion tensor of shape ``(B,)``
             in ``[0, 1]``.
-        mode: Formulation name (``"two_way"``, ``"three_way"``, or
-            ``"derivative_gated"``).
-        y: Ground-truth integer labels of shape ``(B,)`` (required for
-            ``"three_way"`` and ``"derivative_gated"``).
-        lam: Mixing weight on ``p_ref(x)`` vs. ``e_y`` (default 0.6).
+        mode: Formulation name (``"anchored"``, ``"two_way"``, ``"three_way"``,
+            or ``"derivative_gated"``).
+        y: Ground-truth integer labels of shape ``(B,)``.
+        lam: Mixing weight on reference predictions vs. ``e_y`` (default 0.6).
         num_classes: Number of classes ``K`` (10).
         eps_num: Numerical stabilizer in ``delta_2 / (r + eps_num)``.
+        use_amp: If True and on CUDA, run reference forward in FP16 autocast.
 
     Returns:
         Tuple ``(q_r, r_eff)`` where ``q_r`` is a detached probability tensor of
@@ -314,6 +319,14 @@ def build_part_b_distortion_labels(
         raise ValueError(f"mode={mode!r} requires ground-truth labels y.")
 
     one_hot = F.one_hot(y, num_classes=num_classes).float()
+
+    if mode == "anchored":
+        r_eff = r_vec
+        r_col = r_eff.view(-1, 1)
+        ref_blend = (1.0 - r_col) * p_ref_clean + r_col * p_ref_adv
+        q_r = (1.0 - lam) * one_hot + lam * ref_blend
+        return q_r, r_eff
+
     clean_blend = (1.0 - lam) * one_hot + lam * p_ref_clean
 
     if mode == "three_way":
@@ -340,24 +353,28 @@ def part_b_distortion_label_step(
     step_size: float,
     pgd_steps: int = 10,
     beta: float = 6.0,
-    part_b_mode: Literal["two_way", "three_way", "derivative_gated"] = "three_way",
+    part_b_mode: Literal["anchored", "two_way", "three_way", "derivative_gated"] = "anchored",
+    part_b_normalized: bool = True,
+    inner_attack: Literal["ce", "kl"] = "ce",
     soft_lambda: float = 0.6,
     constant_r: float | None = None,
     use_amp: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Training step for Part B distortion-aware labels (Label-r / Label-c).
 
-    Follows TRADES (Zhang et al., 2019), separating clean classification from
-    robustness regularization while replacing the self-distillation target
-    ``p_theta(x)`` with the distortion-aware label ``q_r`` built by
-    :func:`build_part_b_distortion_labels`:
+    Combines a TRADES-style clean + KL trade-off (Zhang et al., 2019) with
+    full-strength hard-label CE PGD-10 inner maximization and distortion-aware
+    reference labels ``q_r`` from :func:`build_part_b_distortion_labels`:
 
-    - **Inner maximization** (TRADES KL objective):
-      ``x' = argmax_{||x' - x||_inf <= eps} D_KL(stopgrad(p_theta(x)) || p_theta(x'))``
+    - **Inner maximization** (default hard-label CE PGD-10, matching AT-8 & Soft-4):
+      ``x' = argmax_{||x' - x||_inf <= eps} L_CE(f_theta(x'), y)``
     - **Constants (no gradient)**: ``x'``, ``r(x, x')`` (or constant ``r_bar``),
-      ``p_ref(x)``, ``p_ref(x')``, ``delta_2``, ``r_eff``, and ``q_r``.
-    - **Outer minimization** (standard unnormalized TRADES trade-off, ``beta=6.0``):
-      ``min_theta L_CE(f_theta(x), e_y) + beta * D_KL(stopgrad(q_r) || p_theta(x'))``
+      ``p_ref(x)``, ``p_ref(x')``, and ``q_r``.
+    - **Outer minimization** (normalized 1:6 TRADES trade-off when ``part_b_normalized=True``):
+      ``min_theta (1 / (1 + beta)) L_CE(f_theta(x), e_y) + (beta / (1 + beta)) D_KL(stopgrad(q_r) || p_theta(x'))``
+      Normalizing weights to sum to 1 preserves the exact gradient scale and
+      weight-decay ratio of the common SGD schedule (``lr=0.1, wd=5e-4``) and
+      prevents early-epoch stalling.
 
     Args:
         model: Student classifier ``f_theta`` in ``train()`` mode.
@@ -368,10 +385,11 @@ def part_b_distortion_label_step(
         eps: L-infinity budget (``8/255``).
         step_size: PGD step size (``2/255``).
         pgd_steps: Number of PGD steps (10).
-        beta: TRADES robustness trade-off coefficient (default 6.0).
-        part_b_mode: Label construction variant (``"two_way"``, ``"three_way"``,
-            or ``"derivative_gated"``).
-        soft_lambda: Mixing weight on ``p_ref(x)`` vs. ``e_y`` for 3-way modes.
+        beta: TRADES robustness-to-clean ratio (default 6.0 -> 1/7 clean, 6/7 robust).
+        part_b_mode: Label construction variant (default ``"anchored"``).
+        part_b_normalized: If True, normalize clean/robust weights by ``1 + beta``.
+        inner_attack: Inner PGD-10 objective (``"ce"`` default, or ``"kl"``).
+        soft_lambda: Mixing weight on reference predictions vs. ``e_y`` (default 0.6).
         constant_r: If provided (``Label-c`` control), use this constant scalar
             ``r_bar`` instead of per-sample ``r(x, x')``.
         use_amp: If True and on CUDA, use FP16 autocast for convolutions.
@@ -382,7 +400,7 @@ def part_b_distortion_label_step(
     amp_enabled = bool(use_amp and x.is_cuda)
     x_adv = pgd_linf_attack(
         model, x, y, eps=eps, step_size=step_size, num_steps=pgd_steps,
-        random_start=True, loss_type="kl", use_amp=amp_enabled
+        random_start=True, loss_type=inner_attack, use_amp=amp_enabled
     )
     if constant_r is not None:
         r = torch.full((x.size(0),), float(constant_r), device=x.device, dtype=torch.float32)
@@ -409,7 +427,12 @@ def part_b_distortion_label_step(
     loss_clean = F.cross_entropy(logits_clean_f, y)
     loss_robust = kl_divergence_per_sample(q_r, logits_adv_f).mean()
 
-    loss = loss_clean + beta * loss_robust
+    if part_b_normalized:
+        w_clean = 1.0 / (1.0 + beta)
+        w_robust = beta / (1.0 + beta)
+        loss = w_clean * loss_clean + w_robust * loss_robust
+    else:
+        loss = loss_clean + beta * loss_robust
 
     adv_acc = (logits_adv_f.argmax(dim=1) == y).float().mean().item()
     return loss, {

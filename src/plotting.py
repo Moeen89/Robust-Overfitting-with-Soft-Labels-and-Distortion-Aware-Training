@@ -170,7 +170,7 @@ def plot_distortion_extremes(output_dir: str, fig_dir: str) -> str:
     npz_path = os.path.join(output_dir, "ssim_probe_samples.npz")
     data = np.load(npz_path)
 
-    fig, axes = plt.subplots(2, 6, figsize=(12.2, 4.8))
+    fig, axes = plt.subplots(2, 6, figsize=(12.4, 5.5))
     groups = [
         ("Smallest $1 - \\mathrm{SSIM}(x, x')$", "smallest"),
         ("Largest $1 - \\mathrm{SSIM}(x, x')$", "largest"),
@@ -192,7 +192,7 @@ def plot_distortion_extremes(output_dir: str, fig_dir: str) -> str:
             img_a = np.clip(np.transpose(adv_imgs[i], (1, 2, 0)), 0.0, 1.0)
 
             ax_clean.imshow(img_c)
-            ax_clean.set_title(f"$x$ ({cls_name})", fontsize=9)
+            ax_clean.set_title(f"$x$ ({cls_name})", fontsize=9, pad=6)
             ax_clean.set_xticks([])
             ax_clean.set_yticks([])
 
@@ -200,6 +200,7 @@ def plot_distortion_extremes(output_dir: str, fig_dir: str) -> str:
             ax_adv.set_title(
                 f"$x'$ ($1-\\mathrm{{SSIM}}={d_vals[i]:.4f}$\n$r={r_vals[i]:.2f}$)",
                 fontsize=8.5,
+                pad=6,
             )
             ax_adv.set_xticks([])
             ax_adv.set_yticks([])
@@ -210,9 +211,9 @@ def plot_distortion_extremes(output_dir: str, fig_dir: str) -> str:
         "Clean ($x$) vs. PGD-10 Adversarial ($x'$) Extremes Ranked by $1 - \\mathrm{SSIM}(x, x')$",
         fontsize=12,
         fontweight="bold",
-        y=1.02,
+        y=0.99,
     )
-    plt.tight_layout()
+    plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94], h_pad=1.8)
     out_base = os.path.join(fig_dir, "fig_part_b_extremes")
     _save_fig(fig, out_base)
     return f"{out_base}.png"

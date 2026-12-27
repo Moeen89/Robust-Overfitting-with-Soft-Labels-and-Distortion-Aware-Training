@@ -176,19 +176,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--part-b-mode",
         type=str,
-        default="three_way",
-        choices=["two_way", "three_way", "derivative_gated"],
+        default="anchored",
+        choices=["anchored", "two_way", "three_way", "derivative_gated"],
         help="Part B soft-label formulation to promote/train for canonical Label-r and Label-c.",
     )
-    parser.add_argument("--label-beta", type=float, default=6.0, help="Part B unnormalized TRADES beta.")
+    parser.add_argument("--label-beta", type=float, default=6.0, help="Part B normalized TRADES beta (default 6.0 -> 1/7 clean, 6/7 robust).")
+    parser.add_argument(
+        "--part-b-inner-attack",
+        type=str,
+        default="ce",
+        choices=["ce", "kl"],
+        help="Part B inner PGD-10 objective (default: ce).",
+    )
     parser.add_argument("--best-part-a", type=str, default="Soft-4", choices=["Soft-4", "Soft-8"])
     parser.add_argument("--best-part-b", type=str, default="Label-r", choices=["Label-r", "Label-c"])
     parser.add_argument("--skip-autoattack", action="store_true")
     return parser.parse_args()
 
 
-def _config_matches_part_b(hist_path: str, mode: str, beta: float) -> bool:
-    """Return True only if an existing Part B checkpoint matches mode, beta, and unnormalized TRADES."""
+def _config_matches_part_b(
+    hist_path: str,
+    mode: str,
+    beta: float,
+    inner_attack: str = "ce",
+    normalized: bool = True,
+) -> bool:
+    """Return True only if an existing Part B checkpoint matches mode, beta, attack, and normalization."""
     if not os.path.exists(hist_path):
         return False
     with open(hist_path, "r", encoding="utf-8") as f:
@@ -196,25 +209,33 @@ def _config_matches_part_b(hist_path: str, mode: str, beta: float) -> bool:
     return (
         cfg.get("part_b_mode") == mode
         and abs(float(cfg.get("label_beta", -1.0)) - float(beta)) < 1e-6
-        and cfg.get("part_b_normalized") is False
+        and cfg.get("part_b_normalized") is normalized
+        and cfg.get("part_b_inner_attack") == inner_attack
     )
 
 
-def _promote_variant_to_label_r(output_dir: str, mode: str, beta: float) -> bool:
+def _promote_variant_to_label_r(
+    output_dir: str,
+    mode: str,
+    beta: float,
+    inner_attack: str = "ce",
+) -> bool:
     """Copy a matching ``Label-r-<mode>`` run into canonical ``Label-r``.
 
-    Verifies that the saved variant matches ``mode``, ``beta``, and the current
-    unnormalized TRADES formulation so legacy runs are never promoted by mistake.
+    Verifies that the saved variant matches ``mode``, ``beta``, ``inner_attack``,
+    and normalized TRADES so older runs are never promoted by mistake.
     """
     src_name = f"Label-r-{mode}"
     src_ckpt_dir = os.path.join(output_dir, "checkpoints", src_name)
     dst_ckpt_dir = os.path.join(output_dir, "checkpoints", "Label-r")
     if not os.path.exists(os.path.join(src_ckpt_dir, "final.pt")):
         return False
-    if not _config_matches_part_b(os.path.join(src_ckpt_dir, "history.json"), mode, beta):
+    if not _config_matches_part_b(
+        os.path.join(src_ckpt_dir, "history.json"), mode, beta, inner_attack=inner_attack, normalized=True
+    ):
         print(
             f">>> Ignoring older {src_name} checkpoint (config does not match "
-            f"unnormalized TRADES mode={mode!r}, beta={beta}); training fresh Label-r."
+            f"normalized TRADES mode={mode!r}, beta={beta}, inner={inner_attack!r}); training fresh Label-r."
         )
         return False
 
@@ -421,22 +442,27 @@ def main() -> None:
                 log_dir,
             )
 
-        promoted = _promote_variant_to_label_r(args.output_dir, args.part_b_mode, args.label_beta)
+        promoted = _promote_variant_to_label_r(
+            args.output_dir, args.part_b_mode, args.label_beta, inner_attack=args.part_b_inner_attack
+        )
         mode_flags = [
             "--ref-ckpt", ref_ckpt,
             "--ssim-stats", ssim_stats,
             "--part-b-mode", args.part_b_mode,
             "--label-beta", str(args.label_beta),
+            "--part-b-inner-attack", args.part_b_inner_attack,
         ]
 
         # Retrain canonical Label-r / Label-c if an existing run came from a different config.
         label_r_hist = os.path.join(args.output_dir, "checkpoints", "Label-r", "history.json")
         force_label_r = os.path.exists(label_r_hist) and not _config_matches_part_b(
-            label_r_hist, args.part_b_mode, args.label_beta
+            label_r_hist, args.part_b_mode, args.label_beta,
+            inner_attack=args.part_b_inner_attack, normalized=True
         )
         label_c_hist = os.path.join(args.output_dir, "checkpoints", "Label-c", "history.json")
         force_label_c = os.path.exists(label_c_hist) and not _config_matches_part_b(
-            label_c_hist, args.part_b_mode, args.label_beta
+            label_c_hist, args.part_b_mode, args.label_beta,
+            inner_attack=args.part_b_inner_attack, normalized=True
         )
 
         label_r_flags = mode_flags + (["--force"] if force_label_r else [])
@@ -468,12 +494,14 @@ def main() -> None:
                 ],
                 log_dir,
             )
+        # Regenerate all tables & figures (updates Part B, Part C summary curve, and All-Model table).
         subprocess.run(
             [
                 sys.executable, "-m", "scripts.make_tables_and_figures",
-                "--part", "B",
+                "--part", "all",
                 "--output-dir", args.output_dir,
                 "--best-part-a", args.best_part_a,
+                "--best-part-b", args.best_part_b,
             ],
             cwd=REPO_ROOT,
             check=True,

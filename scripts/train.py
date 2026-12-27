@@ -43,13 +43,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ssim-stats", type=str, default=None, help="Path to ssim_stats.json.")
     parser.add_argument("--soft-lambda", type=float, default=0.6, help="Part A/B mixing weight on p_ref.")
     parser.add_argument("--soft-temp", type=float, default=1.0, help="Part A reference softmax temperature.")
-    parser.add_argument("--label-beta", type=float, default=6.0, help="Part B unnormalized TRADES beta (default 6.0).")
+    parser.add_argument("--label-beta", type=float, default=6.0, help="Part B TRADES robustness ratio (default 6.0 -> 1/7 clean, 6/7 robust).")
     parser.add_argument(
         "--part-b-mode",
         type=str,
-        default="three_way",
-        choices=["two_way", "three_way", "derivative_gated"],
-        help="Part B soft-label formulation: two_way, three_way, or derivative_gated.",
+        default="anchored",
+        choices=["anchored", "two_way", "three_way", "derivative_gated"],
+        help="Part B soft-label formulation: anchored (default), two_way, three_way, or derivative_gated.",
+    )
+    parser.add_argument(
+        "--part-b-inner-attack",
+        type=str,
+        default="ce",
+        choices=["ce", "kl"],
+        help="Part B inner PGD-10 attack objective (default: ce).",
+    )
+    parser.add_argument(
+        "--part-b-unnormalized",
+        action="store_true",
+        help="Use unnormalized CE + beta*KL instead of normalized 1/(1+beta) + beta/(1+beta).",
     )
     parser.add_argument("--run-name", type=str, default=None, help="Optional output folder override (defaults to --model).")
     parser.add_argument("--loss-w-min", type=float, default=0.5, help="Part C minimum adversarial BCE weight floor.")
@@ -98,6 +110,8 @@ def main() -> None:
         soft_temp=args.soft_temp,
         label_beta=args.label_beta,
         part_b_mode=args.part_b_mode,
+        part_b_normalized=not args.part_b_unnormalized,
+        part_b_inner_attack=args.part_b_inner_attack,
         loss_w_min=args.loss_w_min,
         loss_kl_lambda=args.loss_kl_lambda,
         ref_checkpoint=ref_ckpt,

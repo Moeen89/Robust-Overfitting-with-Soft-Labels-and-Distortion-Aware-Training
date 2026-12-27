@@ -56,10 +56,11 @@ pip install -q git+https://github.com/fra31/auto-attack.git
 
 - **Common Setup (all models):** 40 epochs, SGD (`lr=0.1`, `momentum=0.9`, `weight_decay=5e-4`, `batch_size=128`), LR divided by 10 after epochs 20 and 30. All attacks and SSIM calculations operate strictly in `[0, 1]` pixel space; CIFAR-10 normalization is applied inside `CIFARResNet18.forward()`.
 - **Part A (`Soft-4`, `Soft-8`):** Hard-label PGD-10 inner maximization (`eps=8/255, step=2/255`); outer minimization uses detached convex soft labels $\tilde{y}(x', y) = (1 - \lambda)e_y + \lambda p_{\text{ref}}(x')$ ($\lambda=0.6$) with fixed reference `AT-4` or `AT-8` (best checkpoint).
-- **Part B (`Label-r`, `Label-c`):** Unnormalized TRADES-inspired objective $\mathcal{L}_{\text{CE}}(f_\theta(x), e_y) + \beta D_{\text{KL}}(q_r \| p_\theta(x'))$ ($\beta=6.0$) with KL inner maximization and three selectable distortion-aware label formulations (`--part-b-mode`):
-  1. `two_way`: $q_r(x, x') = (1 - r)p_{\text{ref}}(x) + r p_{\text{ref}}(x')$
-  2. `three_way` *(default)*: $q_r(x, x', y) = (1 - r)\big((1-\lambda)e_y + \lambda p_{\text{ref}}(x)\big) + r p_{\text{ref}}(x')$
-  3. `derivative_gated`: same 3-way form with Lipschitz-gated $\tilde{r} = r \exp(-\delta_2 / (r + \epsilon))$, where $\delta_2 = \frac{1}{2}\|p_{\text{ref}}(x) - p_{\text{ref}}(x')\|_1$.
+- **Part B (`Label-r`, `Label-c`):** Normalized TRADES-style objective $\frac{1}{1+\beta}\mathcal{L}_{\text{CE}}(f_\theta(x), e_y) + \frac{\beta}{1+\beta}D_{\text{KL}}(q_r \| p_\theta(x'))$ ($\beta=6.0$, i.e. $1/7$ clean + $6/7$ robust) with hard-label CE PGD-10 inner maximization and selectable distortion-aware label formulations (`--part-b-mode`):
+  1. `anchored` *(default)*: $q_r(x, x', y) = (1 - \lambda)e_y + \lambda\big((1 - r)p_{\text{ref}}(x) + r p_{\text{ref}}(x')\big)$ ($\lambda = 0.6$)
+  2. `two_way`: $q_r(x, x') = (1 - r)p_{\text{ref}}(x) + r p_{\text{ref}}(x')$
+  3. `three_way`: $q_r(x, x', y) = (1 - r)\big((1-\lambda)e_y + \lambda p_{\text{ref}}(x)\big) + r p_{\text{ref}}(x')$
+  4. `derivative_gated`: same 3-way form with Lipschitz-gated $\tilde{r} = r \exp(-\delta_2 / (r + \epsilon))$, where $\delta_2 = \frac{1}{2}\|p_{\text{ref}}(x) - p_{\text{ref}}(x')\|_1$.
   `Label-c` replaces per-sample $r(x, x')$ with constant $\bar{r}$.
 - **Part C (`Loss-r`, `Loss-c`):** Hard-label, reference-free, **Full Distortion-Aware MART** loss extending Wang et al. (2020): $w(r)\,\mathrm{BCE}(p_\theta(x'), y) + \lambda(1 - r)\,\mathrm{KL}(p_\theta(x) \| p_\theta(x'))\cdot(1 - p_\theta(x)_y)$ with positive BCE floor $w(r) = w_{\min} + (1 - w_{\min})(1 - r)$ ($w_{\min}=0.5$, $\lambda=8.0$). `Loss-c` replaces $r$ with $\bar{r}$.
 
@@ -76,8 +77,8 @@ python -m scripts.run_kaggle_2gpu --stage partA --output-dir outputs
 # Step 2a (Optional): Compare all 3 Part B Label-r candidates (two_way, three_way, derivative_gated)
 python -m scripts.run_kaggle_2gpu --stage partB_compare --part-b-ref AT-4 --best-part-a Soft-4 --output-dir outputs
 
-# Step 2b: Train winning Part B mode (Label-r & Label-c in parallel, unnormalized TRADES beta=6.0)
-python -m scripts.run_kaggle_2gpu --stage partB --part-b-ref AT-4 --part-b-mode three_way --label-beta 6.0 --best-part-a Soft-4 --output-dir outputs
+# Step 2b: Train winning Part B mode (Label-r & Label-c in parallel, CE PGD-10 + normalized 1:6 TRADES)
+python -m scripts.run_kaggle_2gpu --stage partB --part-b-ref AT-4 --part-b-mode anchored --label-beta 6.0 --part-b-inner-attack ce --best-part-a Soft-4 --output-dir outputs
 
 # Step 3: Run Part C and build all final tables & figures
 python -m scripts.run_kaggle_2gpu --stage partC --best-part-a Soft-4 --best-part-b Label-r --output-dir outputs

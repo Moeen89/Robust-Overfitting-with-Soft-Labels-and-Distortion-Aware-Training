@@ -67,11 +67,13 @@ class TrainConfig:
         device: PyTorch device string (e.g., ``"cuda:0"``, ``"cpu"``).
         soft_lambda: Weight on reference prediction in Part A soft labels.
         soft_temp: Softmax temperature for reference logits in Part A.
-        label_beta: TRADES robustness coefficient ``beta`` in Part B (unnormalized
-            ``CE(clean) + beta * KL(q_r || p_adv)``, default 6.0).
-        part_b_mode: Part B soft-label formulation (``"two_way"``,
-            ``"three_way"``, or ``"derivative_gated"``).
-        part_b_normalized: Legacy flag (False = standard unnormalized TRADES scale).
+        label_beta: TRADES robustness-to-clean ratio ``beta`` in Part B
+            (default 6.0 -> ``1/7`` clean CE + ``6/7`` robust KL).
+        part_b_mode: Part B soft-label formulation (``"anchored"``,
+            ``"two_way"``, ``"three_way"``, or ``"derivative_gated"``).
+        part_b_normalized: If True, normalize TRADES weights to sum to 1
+            (``1/(1+beta)`` and ``beta/(1+beta)``) so gradient scale matches AT-8.
+        part_b_inner_attack: Inner PGD-10 loss for Part B (``"ce"`` or ``"kl"``).
         loss_w_min: Minimum adversarial BCE weight floor in Part C (default 0.5).
         loss_kl_lambda: Weight on distortion-gated MART inconsistency in Part C (default 8.0).
         ref_checkpoint: Optional path to a fixed reference network checkpoint.
@@ -102,8 +104,9 @@ class TrainConfig:
     soft_lambda: float = 0.6
     soft_temp: float = 1.0
     label_beta: float = 6.0
-    part_b_mode: str = "three_way"
-    part_b_normalized: bool = False
+    part_b_mode: str = "anchored"
+    part_b_normalized: bool = True
+    part_b_inner_attack: str = "ce"
     loss_w_min: float = 0.5
     loss_kl_lambda: float = 8.0
     ref_checkpoint: str | None = None
