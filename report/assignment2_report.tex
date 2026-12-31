@@ -96,7 +96,7 @@ Inspired by knowledge-distillation smoothing~\cite{chen2021}, we construct each 
   \tilde{\mathbf{y}}(\bx', y) = (1 - \lambda)\,\be_y + \lambda\,\bp_{\mathrm{ref}}(\bx'), \qquad \lambda = 0.6.
   \label{eq:part_a_soft}
 \end{equation}
-Since $\be_y, \bp_{\mathrm{ref}}(\bx') \in \Delta^{K-1}$ and $\lambda \in [0,1]$, $\tilde{\mathbf{y}}(\bx', y)$ is strictly a valid probability vector. Anchoring with $(1-\lambda)\be_y$ limits label noise when $f_{\btheta_{\mathrm{ref}}}$ misclassifies $\bx'$, while $\lambda\bp_{\mathrm{ref}}(\bx')$ supplies data-dependent dark-knowledge smoothing. We use the \textbf{best checkpoint} (\texttt{best.pt}) of \texttt{AT-4} and \texttt{AT-8} as fixed references so they provide well-calibrated probabilities on training data rather than overfit epoch-40 memorization (and \texttt{final.pt} for \texttt{Clean} as specified).
+Since both $\be_y$ and $\bp_{\mathrm{ref}}(\bx')$ are valid $K$-class probability vectors ($K=10$, non-negative entries summing to $1$) and $\lambda \in [0,1]$, every entry satisfies $\tilde{y}_k \ge 0$ and $\sum_{k=1}^K \tilde{y}_k = (1-\lambda) + \lambda = 1$, so $\tilde{\mathbf{y}}(\bx', y)$ is strictly a valid probability vector. Anchoring with $(1-\lambda)\be_y$ limits label noise when $f_{\btheta_{\mathrm{ref}}}$ misclassifies $\bx'$, while $\lambda\bp_{\mathrm{ref}}(\bx')$ supplies data-dependent dark-knowledge smoothing. We use the \textbf{best checkpoint} (\texttt{best.pt}) of \texttt{AT-4} and \texttt{AT-8} as fixed references so they provide well-calibrated probabilities on training data rather than overfit epoch-40 memorization (and \texttt{final.pt} for \texttt{Clean} as specified).
 
 \textbf{Optimization Problems and Label / Gradient Separation:}
 \begin{align}
@@ -169,11 +169,11 @@ Table~\ref{tab:part_a} compares \texttt{Soft-4} and \texttt{Soft-8} against \tex
 \end{align}
 with $\beta = 6.0$ (the classic TRADES $1{:}6$ ratio, normalized by $1+\beta=7$ so the total gradient norm and weight-decay ratio match \texttt{AT-8} and \texttt{Soft-4} without early-epoch stalling). Here $\bx'$, $r(\bx,\bx')$, $\bp_{\mathrm{ref}}(\bx)$, $\bp_{\mathrm{ref}}(\bx')$, and $q_r$ are all detached constants. \texttt{Label-c} uses the exact same objective with constant $\bar{r}=0.5126$. \emph{(Design note: In preliminary ablations using TRADES-KL inner maximization, training attacks proved much weaker than CE evaluation attacks---$68\text{--}73\%$ KL train acc vs.\ $43\text{--}44\%$ CE test PGD-20---whereas hard-label CE inner maximization in Eq.~\eqref{eq:part_b_inner} preserves full attack strength while retaining TRADES's clean-vs.-robust outer decomposition.)}
 
-\textbf{Proof of Valid Probability Vectors:} The clean term uses $\be_y \in \Delta^{K-1}$. For $q_r$, each component $\be_y$, $\bp_{\mathrm{ref}}(\bx)$, and $\bp_{\mathrm{ref}}(\bx')$ lies in $\Delta^{K-1}$ (non-negative entries summing to $1$). Since $\lambda = 0.6 \in [0,1]$ and $r \in [0,1]$, the three mixing weights $w_1 = 1-\lambda = 0.4$, $w_2 = \lambda(1-r)$, and $w_3 = \lambda r$ are all non-negative and sum to
+\textbf{Proof of Valid Probability Vectors:} The clean term uses the one-hot vector $\be_y$ (entries in $\{0,1\}$ summing to $1$). For $q_r$, each component $\be_y$, $\bp_{\mathrm{ref}}(\bx)$, and $\bp_{\mathrm{ref}}(\bx')$ is a valid $K$-class probability vector ($K=10$: non-negative entries summing to $1$). Since $\lambda = 0.6 \in [0,1]$ and $r \in [0,1]$, the three mixing weights $w_1 = 1-\lambda = 0.4$, $w_2 = \lambda(1-r)$, and $w_3 = \lambda r$ are all non-negative and sum to
 \[
   w_1 + w_2 + w_3 = (1 - \lambda) + \lambda(1 - r) + \lambda r = 1.
 \]
-Hence $q_r(\bx, \bx', y)_k \ge 0$ for all $k$ and $\sum_{k=1}^K q_r(\bx, \bx', y)_k = w_1\cdot 1 + w_2\cdot 1 + w_3\cdot 1 = 1$, proving $q_r \in \Delta^{K-1}$.
+Hence $q_r(\bx, \bx', y)_k \ge 0$ for every class $k \in \{1,\dots,K\}$ and $\sum_{k=1}^K q_r(\bx, \bx', y)_k = w_1\cdot 1 + w_2\cdot 1 + w_3\cdot 1 = 1$, proving $q_r$ is a valid probability vector.
 
 \textbf{Behavior at Extreme Distortion:}
 \begin{itemize}
