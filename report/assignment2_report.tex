@@ -1,0 +1,337 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=0.62in, top=0.68in, bottom=0.65in, headheight=20pt, headsep=8pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[colorlinks=true, linkcolor=accent, citecolor=accent, urlcolor=accent]{hyperref}
+
+% Match the course assignment visual identity
+\definecolor{accent}{RGB}{139,30,45}
+\definecolor{boxbg}{RGB}{250,245,246}
+\definecolor{subtle}{RGB}{90,90,90}
+
+% Compact section spacing to fit cleanly within the strict 6-page limit
+\titleformat{\section}{\large\bfseries\color{accent}}{\thesection}{0.6em}{}[\vspace{2pt}\titlerule]
+\titlespacing*{\section}{0pt}{8pt}{4pt}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{5pt}{2pt}
+
+\captionsetup{font=small, labelfont={bf,color=accent}, skip=4pt}
+\setlist[itemize]{leftmargin=1.3em, itemsep=1pt, topsep=2pt, parsep=0pt}
+\setlist[enumerate]{leftmargin=1.4em, itemsep=1pt, topsep=2pt, parsep=0pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{subtle}EE 48012 / 58012 — Security, Privacy \& Robustness in ML}
+\fancyhead[R]{\footnotesize\color{subtle}Graded Assignment 2 Report}
+\fancyfoot[C]{\footnotesize\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{accent}\leaders\hrule height \headrulewidth\hfill}}
+
+\newcommand{\bx}{\mathbf{x}}
+\newcommand{\be}{\mathbf{e}}
+\newcommand{\bp}{\mathbf{p}}
+\newcommand{\bdelta}{\boldsymbol{\delta}}
+\newcommand{\btheta}{\boldsymbol{\theta}}
+\newcommand{\LCE}{\mathcal{L}_{\mathrm{CE}}}
+\newcommand{\DKL}{D_{\mathrm{KL}}}
+\newcommand{\BCE}{\mathrm{BCE}}
+\newcommand{\SSIM}{\mathrm{SSIM}}
+\newcommand{\sg}{\mathrm{stopgrad}}
+
+\begin{document}
+
+% --- Compact Academic Title Banner ---
+\thispagestyle{plain}
+\begin{center}
+  {\small\bfseries\color{accent}EE 48012 / 58012 — Special Topics on EE: Security, Privacy \& Robustness in Machine Learning}\\[3pt]
+  {\Large\bfseries Mitigating Robust Overfitting with Soft Labels and Distortion-Aware Training}\\[4pt]
+  {\small\textbf{Code Repository:} \href{https://github.com/Moeen89/Robust-Overfitting-with-Soft-Labels-and-Distortion-Aware-Training}{\texttt{github.com/Moeen89/Robust-Overfitting-with-Soft-Labels-and-Distortion-Aware-Training}}}
+\end{center}
+\vspace{-4pt}
+\noindent{\color{accent}\rule{\linewidth}{0.8pt}}
+\vspace{2pt}
+
+% ============================================================================
+\section{Common Experimental Setup}
+% ============================================================================
+All models share an identical experimental pipeline implemented in PyTorch on Kaggle 2$\times$T4 GPUs (running independent model pairs in parallel across \texttt{cuda:0} and \texttt{cuda:1}):
+\begin{itemize}
+  \item \textbf{Data:} CIFAR-10~\cite{krizhevsky2009} with a fixed class-stratified split of 49,000 training images (augmented with 4-pixel-padded random crops and random horizontal flips), 1,000 unaugmented validation images (100/class), and 10,000 test images.
+  \item \textbf{Architecture \& Normalization:} ResNet-18~\cite{he2016} with a $3\times 3$ stride-1 stem and no max-pooling. Channel-wise CIFAR-10 normalization is applied \emph{inside} \texttt{forward()} so that all perturbations $\bx'$, SSIM scores, and AutoAttack evaluations operate strictly in $[0,1]^{3\times 32\times 32}$ pixel space.
+  \item \textbf{Optimization \& Threat Model:} 40 epochs, SGD (momentum $0.9$, weight decay $5\cdot 10^{-4}$, batch size $128$, initial $\mathrm{lr}=0.1$ divided by $10$ after epochs $20$ and $30$). Training attacks use random-start PGD-10~\cite{madry2018} with $\varepsilon=8/255$, step size $2/255$ (and $\varepsilon_{\mathrm{ref}}=4/255$, step size $1/255$ for \texttt{AT-4}). Convolutions use FP16 AMP (\texttt{channels\_last}) while $\bx'$ updates, $\mathrm{sign}(\nabla_{\bx'})$, losses, SSIM, and all test evaluations run in FP32. We retain both the \emph{best} (highest validation PGD-10 accuracy) and \emph{final} checkpoints.
+  \item \textbf{Metrics:} Test clean accuracy and PGD-20 ($\varepsilon=8/255$, step $2/255$, random start) for best and final checkpoints; robust overfitting gap $\Delta_{\mathrm{gap}} = \mathrm{PGD20}(\text{best}) - \mathrm{PGD20}(\text{final})$; and final-checkpoint PGD-20 and standard $\ell_\infty$ AutoAttack~\cite{croce2020} on the first 1,000 test images.
+\end{itemize}
+
+% ============================================================================
+\section{Part A: Soft Labels from a Reference Network}
+% ============================================================================
+\subsection{Task 1: Baseline (\texttt{AT-8}) and Reference Models (\texttt{AT-4}, \texttt{Clean})}
+We train \texttt{AT-8} ($\varepsilon=8/255$), \texttt{AT-4} ($\varepsilon_{\mathrm{ref}}=4/255$), and \texttt{Clean} ($\varepsilon_{\mathrm{ref}}=0$, standard ERM with the identical 40-epoch schedule, achieving $94.20\%$ validation clean accuracy and $98.88\%$ training accuracy at its final epoch-40 checkpoint). Figure~\ref{fig:at8_overfit} plots training and validation PGD-10 accuracy for \texttt{AT-8}.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.56\linewidth]{figures/fig_part_a_at8_overfitting.pdf}
+  \caption{\texttt{AT-8} training vs.\ validation PGD-10 accuracy across 40 epochs. Learning-rate decays occur after epochs 20 and 30; the test PGD-20 robust overfitting gap is $+0.19\text{ pp}$ (best epoch 38: $49.75\%$ vs.\ final: $49.56\%$).}
+  \label{fig:at8_overfit}
+\end{figure}
+
+\textbf{Overfitting Behavior on the 40-Epoch Schedule:} Between epochs 1 and 20 ($\mathrm{lr}=0.1$), training and validation PGD-10 track closely up to $\approx 45\%$ (train--val gap $0.2\text{ pp}$). After the first LR decay ($\mathrm{lr}=0.01$), validation PGD-10 jumps to $50.9\%$ at epoch 23 and then \emph{declines} to $49.7\%$ by epoch 30 ($-1.2\text{ pp}$) while training PGD-10 climbs to $56.3\%$---the onset of robust overfitting~\cite{rice2020}. The second LR decay ($\mathrm{lr}=0.001$) at epoch 30 produces a generalization bounce to $52.5\%$ (epoch 38), leaving only 10 low-LR epochs (reaching $60.9\%$ training PGD-10 and widening the train--val gap to $8.7\text{ pp}$), which yields a modest test PGD-20 overfitting gap of $\mathbf{+0.19\text{ pp}}$ ($49.75\% \to 49.56\%$). In contrast, \texttt{AT-4} faces an easier $4/255$ threat model, converges faster ($82.1\%$ training PGD-10), peaks earlier (epoch 31), and exhibits a larger test PGD-20 overfitting gap of $\mathbf{+1.08\text{ pp}}$ ($37.81\% \to 36.73\%$).
+
+\subsection{Task 2: Soft-Label Method, Inner/Outer Problems, and Constants}
+Inspired by knowledge-distillation smoothing~\cite{chen2021}, we construct each adversarial sample's soft label as a convex combination of the one-hot ground truth $\be_y$ and the fixed reference network's prediction $\bp_{\mathrm{ref}}(\bx') = \mathrm{softmax}(f_{\btheta_{\mathrm{ref}}}(\bx'))$:
+\begin{equation}
+  \tilde{\mathbf{y}}(\bx', y) = (1 - \lambda)\,\be_y + \lambda\,\bp_{\mathrm{ref}}(\bx'), \qquad \lambda = 0.6.
+  \label{eq:part_a_soft}
+\end{equation}
+Since $\be_y, \bp_{\mathrm{ref}}(\bx') \in \Delta^{K-1}$ and $\lambda \in [0,1]$, $\tilde{\mathbf{y}}(\bx', y)$ is strictly a valid probability vector. Anchoring with $(1-\lambda)\be_y$ limits label noise when $f_{\btheta_{\mathrm{ref}}}$ misclassifies $\bx'$, while $\lambda\bp_{\mathrm{ref}}(\bx')$ supplies data-dependent dark-knowledge smoothing. We use the \textbf{best checkpoint} (\texttt{best.pt}) of \texttt{AT-4} and \texttt{AT-8} as fixed references so they provide well-calibrated probabilities on training data rather than overfit epoch-40 memorization (and \texttt{final.pt} for \texttt{Clean} as specified).
+
+\textbf{Optimization Problems and Label / Gradient Separation:}
+\begin{align}
+  \text{Inner maximization (hard label } y\text{):} \qquad & \bx' = \arg\max_{\|\bx' - \bx\|_\infty \le \varepsilon,\; \bx' \in [0,1]^d} \LCE\big(f_{\btheta}(\bx'),\, y\big), \label{eq:part_a_inner} \\
+  \text{Outer minimization (soft label } \tilde{\mathbf{y}}\text{):} \qquad & \min_{\btheta}\; \mathbb{E}_{(\bx,y)\sim\mathcal{D}}\!\Big[\LCE\big(f_{\btheta}(\bx'),\, \sg(\tilde{\mathbf{y}}(\bx', y))\big)\Big], \label{eq:part_a_outer}
+\end{align}
+where $\LCE(\mathbf{z}, \mathbf{q}) = -\sum_{k=1}^{K} q_k \log\mathrm{softmax}(\mathbf{z})_k$. The inner PGD-10 attack uses the \textbf{hard label $y$} (with $f_{\btheta}$ in \texttt{eval()} mode and parameters frozen) to preserve full test-aligned attack strength. During the outer update, \textbf{$\bx'$, $\btheta_{\mathrm{ref}}$, $\bp_{\mathrm{ref}}(\bx')$, and $\tilde{\mathbf{y}}(\bx', y)$ are all treated as constants (no gradient)}; gradients flow exclusively through $f_{\btheta}(\bx')$ into $\btheta$.
+
+\subsection{Task 3: Evaluation and Reference Probe}
+Table~\ref{tab:part_a} compares \texttt{Soft-4} and \texttt{Soft-8} against \texttt{AT-8} and \texttt{AT-4}. Table~\ref{tab:part_a_probe} reports the diagnostic probe on 5,000 unaugmented training images $\bx$ and their PGD-10 adversarial counterparts $\bx'$ ($\varepsilon=8/255$, step $2/255$) crafted against \texttt{Soft-4} (\texttt{best.pt}).
+
+\begin{table}[htbp]
+  \centering
+  \caption{Part A test-set metrics on CIFAR-10 (10,000 images) and first 1,000 test images (final checkpoint).}
+  \label{tab:part_a}
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{@{}lcccccccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Best Ep} & \textbf{Best Clean} & \textbf{Best PGD-20} & \textbf{Final Clean} & \textbf{Final PGD-20} & \textbf{Gap (pp)} & \textbf{1k PGD-20} & \textbf{1k AA} \\
+    \midrule
+    \texttt{AT-8}   & 38 & 81.28\% & 49.75\% & 81.67\% & 49.56\% & $+0.19$ & \textbf{48.5\%} & \textbf{45.6\%} \\
+    \texttt{AT-4}   & 31 & 88.22\% & 37.81\% & 88.54\% & 36.73\% & $+1.08$ & 36.5\% & 34.5\% \\
+    \texttt{Soft-4} & 40 & \textbf{83.84\%} & 48.68\% & \textbf{83.84\%} & 48.63\% & \textbf{$+0.05$} & 47.9\% & 45.1\% \\
+    \texttt{Soft-8} & 31 & 81.39\% & \textbf{50.15\%} & 81.59\% & \textbf{50.09\%} & $+0.06$ & 48.2\% & 44.9\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Part A Task 3 reference probe: accuracy and mean true-class probability $p_{\mathrm{ref}}(\cdot)_y$ across 5,000 training images $\bx$ and PGD-10 samples $\bx'$ crafted against \texttt{Soft-4}.}
+  \label{tab:part_a_probe}
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \textbf{Reference} & \textbf{Clean $\bx$ Acc} & \textbf{Clean $\bx$ Mean $p_{\mathrm{ref}}(y)$} & \textbf{Adv $\bx'$ Acc} & \textbf{Adv $\bx'$ Mean $p_{\mathrm{ref}}(y)$} & \textbf{$\Delta$ Acc} & \textbf{$\Delta p_{\mathrm{ref}}(y)$} \\
+    \midrule
+    \texttt{Clean} ($\varepsilon_{\mathrm{ref}}=0$)       & 99.42\% & 0.9847 & 72.66\% & 0.7027 & $-26.76\text{ pp}$ & $-0.2820$ \\
+    \texttt{AT-4} ($\varepsilon_{\mathrm{ref}}=4/255$)    & 95.26\% & 0.8739 & 68.88\% & 0.6173 & $-26.38\text{ pp}$ & $-0.2566$ \\
+    \texttt{AT-8} ($\varepsilon_{\mathrm{ref}}=8/255$)    & 87.52\% & 0.7097 & 67.24\% & 0.5587 & $-20.28\text{ pp}$ & $-0.1510$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Task 4: Analysis and Questions}
+\begin{itemize}
+  \item \textbf{Should $\varepsilon_{\mathrm{ref}}$ be larger or smaller than $\varepsilon$?} \textbf{Smaller} ($0 < \varepsilon_{\mathrm{ref}} < \varepsilon$, such as \texttt{AT-4} at $4/255$). Table~\ref{tab:part_a_probe} shows that \texttt{AT-4} strictly outperforms \texttt{AT-8} on \emph{both} clean $\bx$ ($95.26\%$ vs.\ $87.52\%$; mean $p_{\mathrm{ref}}(y)$ $0.8739$ vs.\ $0.7097$) \emph{and} adversarial $\bx'$ crafted against \texttt{Soft-4} ($68.88\%$ vs.\ $67.24\%$; mean $p_{\mathrm{ref}}(y)$ $0.6173$ vs.\ $0.5587$). Consequently, \texttt{Soft-4} gains $+2.25\text{ pp}$ clean accuracy over \texttt{Soft-8} ($83.84\%$ vs.\ $81.59\%$) and slightly beats \texttt{Soft-8} under AutoAttack ($45.1\%$ vs.\ $44.9\%$), while \texttt{Soft-8} achieves higher test PGD-20 ($50.09\%$ vs.\ $48.63\%$) at the cost of inheriting \texttt{AT-8}'s clean-accuracy penalty.
+  \item \textbf{What happens at $\varepsilon_{\mathrm{ref}} = 0$ and at $\varepsilon_{\mathrm{ref}} = \varepsilon$?} At $\varepsilon_{\mathrm{ref}}=0$ (\texttt{Clean}), the model heavily memorizes clean training images ($99.42\%$ acc, mean $p_{\mathrm{ref}}(\bx)_y=0.9847 \approx 1$, providing virtually no label smoothing) yet suffers the largest vulnerability drop on $\bx'$ ($-26.76\text{ pp}$ acc, $-0.2820$ prob). Note that \texttt{Clean}'s $72.66\%$ accuracy on \texttt{Soft-4}'s $\bx'$ is inflated only because robust-to-clean transfer is limited by feature misalignment; if \texttt{Clean} were actually used to train a student, the student would align with \texttt{Clean}'s non-robust features, causing transfer attacks to collapse \texttt{Clean} and inject high-confidence mislabels. At $\varepsilon_{\mathrm{ref}}=\varepsilon$ (\texttt{AT-8}), predictions are the most invariant to perturbation (smallest drop: $-20.28\text{ pp}$, $-0.1510$), yielding strong PGD-20 regularization ($50.09\%$ for \texttt{Soft-8}) but noticeably lower base accuracy ($87.52\%$ clean) and flatter confidence ($0.5587$ on $\bx'$).
+  \item \textbf{What do we expect for $\varepsilon_{\mathrm{ref}} > \varepsilon$?} Extrapolating the monotonic decline in Table~\ref{tab:part_a_probe} ($99.42\% \to 95.26\% \to 87.52\%$ clean acc; $0.7027 \to 0.6173 \to 0.5587$ adv probability), training a reference with $\varepsilon_{\mathrm{ref}} > \varepsilon$ (e.g., $16/255$) forces invariance over overlapping class balls, causing severe underfitting, low accuracy, and near-uniform soft targets ($\approx 1/K$) that degrade both clean and robust accuracy of the student.
+  \item \textbf{Do soft labels reduce the robust overfitting gap?} \textbf{Yes.} Both \texttt{Soft-4} ($+0.05\text{ pp}$, peaking at epoch 40) and \texttt{Soft-8} ($+0.06\text{ pp}$) cut \texttt{AT-8}'s gap ($+0.19\text{ pp}$) by over $3\times$, effectively eliminating late-epoch robust overfitting.
+\end{itemize}
+
+% ============================================================================
+\section{Part B: Distortion-Aware Labels}
+% ============================================================================
+\subsection{Task 1: SSIM Calibration, TRADES-Inspired Objective, and Simplex Proof}
+\textbf{Fixed Distortion Calibration:} Using Wang et al.'s~\cite{wang2004} SSIM ($11\times 11$ Gaussian window, $\sigma=1.5$, reflect-padded, averaged over pixels and RGB channels), we craft PGD-10 perturbations against \texttt{AT-8} (\texttt{best.pt}) over 5,000 unaugmented training images and compute the fixed 95th percentile of $1 - \SSIM(\bx, \bx')$:
+\[
+  c = 0.11082, \qquad r(\bx, \bx') = \min\!\left(1,\; \frac{1 - \SSIM(\bx, \bx')}{c}\right) \in [0, 1], \qquad \bar{r} = \frac{1}{5000}\sum_{i=1}^{5000} r(\bx_i, \bx_i') = 0.5126
+\]
+(median $r = 0.4688$, minimum $1-\SSIM = 0.0130$, maximum $1-\SSIM = 0.3257$, and exactly $5.0\%$ of samples clipped at $r=1$). Based on Part A (Table~\ref{tab:part_a_probe}), we choose \texttt{AT-4} (\texttt{best.pt}) as the reference network $f_{\btheta_{\mathrm{ref}}}$ because it strictly dominates \texttt{AT-8} on both $\bp_{\mathrm{ref}}(\bx)$ and $\bp_{\mathrm{ref}}(\bx')$.
+
+\textbf{Objective and Inner Maximization:} Recalling TRADES~\cite{zhang2019}, we decouple clean classification from robust boundary matching while supervising $\bx'$ with a ground-truth-anchored, distortion-aware soft label $q_r$ combining both $\bp_{\mathrm{ref}}(\bx)$ and $\bp_{\mathrm{ref}}(\bx')$:
+\begin{align}
+  q_r(\bx, \bx', y) &= (1 - \lambda)\,\be_y + \lambda\Big((1 - r)\,\bp_{\mathrm{ref}}(\bx) + r\,\bp_{\mathrm{ref}}(\bx')\Big), \qquad \lambda = 0.6, \label{eq:part_b_q} \\
+  \text{Inner max:} \qquad \bx' &= \arg\max_{\|\bx' - \bx\|_\infty \le \varepsilon,\; \bx' \in [0,1]^d} \LCE\big(f_{\btheta}(\bx'),\, y\big), \label{eq:part_b_inner} \\
+  \text{Outer min:} \qquad \min_{\btheta}\; &\mathbb{E}_{(\bx,y)\sim\mathcal{D}}\!\left[\frac{1}{1+\beta}\,\LCE\big(f_{\btheta}(\bx),\, \be_y\big) + \frac{\beta}{1+\beta}\,\DKL\!\Big(\sg\big(q_r(\bx, \bx', y)\big) \,\Big\|\, \bp_{\btheta}(\bx')\Big)\right], \label{eq:part_b_outer}
+\end{align}
+with $\beta = 6.0$ (the classic TRADES $1{:}6$ ratio, normalized by $1+\beta=7$ so the total gradient norm and weight-decay ratio match \texttt{AT-8} and \texttt{Soft-4} without early-epoch stalling). Here $\bx'$, $r(\bx,\bx')$, $\bp_{\mathrm{ref}}(\bx)$, $\bp_{\mathrm{ref}}(\bx')$, and $q_r$ are all detached constants. \texttt{Label-c} uses the exact same objective with constant $\bar{r}=0.5126$. \emph{(Design note: In preliminary ablations using TRADES-KL inner maximization, training attacks proved much weaker than CE evaluation attacks---$68\text{--}73\%$ KL train acc vs.\ $43\text{--}44\%$ CE test PGD-20---whereas hard-label CE inner maximization in Eq.~\eqref{eq:part_b_inner} preserves full attack strength while retaining TRADES's clean-vs.-robust outer decomposition.)}
+
+\textbf{Proof of Valid Probability Vectors:} The clean term uses $\be_y \in \Delta^{K-1}$. For $q_r$, each component $\be_y$, $\bp_{\mathrm{ref}}(\bx)$, and $\bp_{\mathrm{ref}}(\bx')$ lies in $\Delta^{K-1}$ (non-negative entries summing to $1$). Since $\lambda = 0.6 \in [0,1]$ and $r \in [0,1]$, the three mixing weights $w_1 = 1-\lambda = 0.4$, $w_2 = \lambda(1-r)$, and $w_3 = \lambda r$ are all non-negative and sum to
+\[
+  w_1 + w_2 + w_3 = (1 - \lambda) + \lambda(1 - r) + \lambda r = 1.
+\]
+Hence $q_r(\bx, \bx', y)_k \ge 0$ for all $k$ and $\sum_{k=1}^K q_r(\bx, \bx', y)_k = w_1\cdot 1 + w_2\cdot 1 + w_3\cdot 1 = 1$, proving $q_r \in \Delta^{K-1}$.
+
+\textbf{Behavior at Extreme Distortion:}
+\begin{itemize}
+  \item \textbf{Imperceptible distortion ($r \approx 0$):} $q_0 = 0.4\,\be_y + 0.6\,\bp_{\mathrm{ref}}(\bx)$. Because $\bx'$ looks visually identical to $\bx$, the robust KL term pulls $\bp_{\btheta}(\bx')$ toward the reference's clean prediction $\bp_{\mathrm{ref}}(\bx)$ ($95.26\%$ accurate), enforcing local invariance while ignoring any adversarial transfer error in $\bp_{\mathrm{ref}}(\bx')$.
+  \item \textbf{Maximal visible distortion ($r \approx 1$):} $q_1 = 0.4\,\be_y + 0.6\,\bp_{\mathrm{ref}}(\bx')$, reducing identically to Part A's \texttt{Soft-4} label. When $\bx'$ is visibly distorted, the objective relaxes invariance to clean $\bp_{\mathrm{ref}}(\bx)$ and adopts the reference's softer uncertainty on $\bx'$ while keeping the $0.4\,\be_y$ anchor against reference misclassifications.
+\end{itemize}
+
+\subsection{Task 2: Evaluation, Distortion Histogram, and Extreme Distortion Pairs}
+Table~\ref{tab:part_b} compares \texttt{Label-r} and \texttt{Label-c} against \texttt{AT-8} and \texttt{Soft-4} (best Part A model). Figures~\ref{fig:r_hist} and~\ref{fig:extremes} show the distribution of $r(\bx, \bx')$ and the 3 smallest and 3 largest $1 - \SSIM(\bx, \bx')$ pairs from the 5,000 calibration images.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Part B comparison on CIFAR-10 test set and first 1,000 test images (using \texttt{AT-4} as reference).}
+  \label{tab:part_b}
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{@{}lcccccccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Best Ep} & \textbf{Best Clean} & \textbf{Best PGD-20} & \textbf{Final Clean} & \textbf{Final PGD-20} & \textbf{Gap (pp)} & \textbf{1k PGD-20} & \textbf{1k AA} \\
+    \midrule
+    \texttt{AT-8}    & 38 & 81.28\% & \textbf{49.75\%} & 81.67\% & \textbf{49.56\%} & $+0.19$ & \textbf{48.5\%} & 45.6\% \\
+    \texttt{Soft-4}  & 40 & 83.84\% & 48.68\% & 83.84\% & 48.63\% & $+0.05$ & 47.9\% & 45.1\% \\
+    \texttt{Label-r} & 34 & 84.41\% & 48.41\% & 84.53\% & 48.06\% & $+0.35$ & 48.4\% & 45.4\% \\
+    \texttt{Label-c} & 36 & \textbf{84.63\%} & 48.33\% & \textbf{84.77\%} & 48.67\% & \textbf{$-0.34$} & 48.3\% & \textbf{46.4\%} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.52\linewidth]{figures/fig_part_b_r_histogram.pdf}
+  \caption{Histogram of normalized SSIM distortion $r(\bx, \bx')$ over 5,000 training images crafted against \texttt{AT-8} ($c=0.11082$, mean $\bar{r}=0.5126$, and exact $5.0\%$ spike clipped at $r=1$).}
+  \label{fig:r_hist}
+\end{figure}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.96\linewidth]{figures/fig_part_b_extremes.pdf}
+  \caption{Clean ($\bx$) vs.\ PGD-10 adversarial ($\bx'$) images with the 3 smallest (top row, $1-\SSIM \approx 0.013$, $r=0.12$) and 3 largest (bottom row, $1-\SSIM \in [0.264, 0.326]$, $r=1.00$) structural distortions among the 5,000 calibration samples.}
+  \label{fig:extremes}
+\end{figure}
+
+\subsection{Task 3: Analysis and Questions}
+\begin{itemize}
+  \item \textbf{Why are both $\bp_{\mathrm{ref}}(\bx)$ and $\bp_{\mathrm{ref}}(\bx')$ useful, and when is each unreliable?}
+    $\bp_{\mathrm{ref}}(\bx)$ is unaffected by adversarial perturbations, retains high clean accuracy ($95.26\%$), and supplies rich inter-class dark knowledge that enforces local invariance when $r \approx 0$; however, it is \emph{blind} to the perturbation $\bdelta$, so it can remain overconfident when $\bx'$ is genuinely degraded. Conversely, $\bp_{\mathrm{ref}}(\bx')$ directly observes $\bx'$ and naturally lowers confidence on corrupted inputs, curbing memorization; however, it is vulnerable to \emph{adversarial transferability} (dropping to $68.88\%$ accuracy for \texttt{AT-4}), so it can mislabel $\bx'$ even when the perturbation is visually imperceptible ($r \approx 0$). Combining both clearly helps: both \texttt{Label-r} ($84.53\%$ clean, $45.4\%$ AA) and \texttt{Label-c} ($84.77\%$ clean, $46.4\%$ AA) outperform \texttt{Soft-4} ($83.84\%$ clean, $45.1\%$ AA), which used $\bp_{\mathrm{ref}}(\bx')$ alone.
+  \item \textbf{Does per-sample $r$ help compared with constant $\bar{r}$?} \textbf{No, in Part B constant $\bar{r}$ outperformed per-sample $r$ across all key metrics.} \texttt{Label-c} achieved higher final clean accuracy ($84.77\%$ vs.\ $84.53\%$), higher final PGD-20 ($48.67\%$ vs.\ $48.06\%$), a negative overfitting gap ($-0.34\text{ pp}$ vs.\ $+0.35\text{ pp}$), and the \textbf{highest AutoAttack robustness of all 8 models ($46.4\%$ vs.\ $45.4\%$, beating \texttt{AT-8} by $+0.8\text{ pp}$ while adding $+3.10\text{ pp}$ clean accuracy)}.
+  \item \textbf{Do the images with large $r$ look harder to classify?} \textbf{No.} As Figure~\ref{fig:extremes} vividly demonstrates, the 3 images with the largest $1-\SSIM$ ($r=1.00$) are an airplane against uniform blue sky, a jet on pitch-black background, and a horse on pitch-black background, whereas the 3 smallest-$r$ images ($r=0.12$) are busy, high-contrast trucks and automobiles. Adding $\pm 8/255$ noise causes a massive relative variance change in SSIM on \emph{smooth, flat backgrounds}, even though the foreground silhouettes remain unmistakably recognizable to a human. Because SSIM detects background flatness rather than true semantic ambiguity, pushing flat-background images strongly toward noisier $\bp_{\mathrm{ref}}(\bx')$ ($68.88\%$ acc) injected label noise into \texttt{Label-r}, explaining why the fixed balanced blend $\bar{r}$ (\texttt{Label-c}) generalized better.
+\end{itemize}
+
+% ============================================================================
+\section{Part C: Distortion-Aware Loss}
+% ============================================================================
+\subsection{Task 1: Full Distortion-Aware MART Objective and Safeguards}
+Keeping only the hard label $\be_y$ and removing the reference network completely, we extend the full MART objective~\cite{wang2020}---Boosted Cross-Entropy ($\BCE$) plus misclassification-weighted consistency---using the detached per-sample distortion $r = r(\bx, \bx') \in [0,1]$ (with standard hard-label CE PGD-10 inner maximization):
+\begin{align}
+  \BCE\big(\bp_{\btheta}(\bx'), y\big) &= -\log p_{\btheta}(\bx')_y - \log\!\Big(1 - \max_{k \neq y} p_{\btheta}(\bx')_k\Big), \label{eq:bce} \\
+  w(r) &= w_{\min} + (1 - w_{\min})(1 - r) \in [w_{\min}, 1], \qquad w_{\min} = 0.5, \label{eq:wr} \\
+  \mathcal{L}_{\mathrm{Loss\text{-}r}}(\btheta) &= \mathbb{E}_{(\bx,y)\sim\mathcal{D}}\!\Big[ w(r)\,\BCE\big(\bp_{\btheta}(\bx'), y\big) + \lambda\,(1 - r)\,\DKL\big(\bp_{\btheta}(\bx) \,\|\, \bp_{\btheta}(\bx')\big)\cdot\big(1 - p_{\btheta}(\bx)_y\big) \Big], \label{eq:part_c}
+\end{align}
+with $\lambda = 8.0$ (chosen so $\lambda(1-\bar{r}) \approx 3.9$, matching MART's standard $\sim 4\text{--}5$ average consistency scale). \texttt{Loss-c} replaces per-sample $r$ with constant $\bar{r}=0.5126$.
+
+\textbf{Treatment of Visibly Distorted Samples:} At $r = 0$ (invisible perturbation), $w(0)=1$ and $1-r=1$, recovering exact original MART---enforcing both full $\BCE$ margin pressure and clean-to-adversarial consistency on hard examples. As $r \to 1$ (visibly distorted $\bx'$), $w(r)$ halves the harsh hard-label $\BCE$ penalty down to $w_{\min}=0.5$ to curb boundary memorization, while $(1-r)\to 0$ turns off the consistency penalty so the model is not forced to match $\bp_{\btheta}(\bx')$ to clean $\bp_{\btheta}(\bx)$ when $\bx'$ is visibly degraded.
+
+\textbf{What Could Go Wrong and How We Avoid It:}
+\begin{enumerate}
+  \item \emph{Zero adversarial gradient / blind spots at $r = 1$:} Because $c$ clips the top $5\%$ of samples to $r=1$, naive $(1-r)\,\BCE$ would zero out \emph{both} terms on the most distorted $5\%$ of training attacks, leaving severe vulnerability to high-distortion perturbations. \textbf{Safeguard:} The positive floor $w_{\min}=0.5$ guarantees every sample retains at least $50\%$ adversarial $\BCE$ supervision, while $(1-r)=0$ safely relaxes only the clean-matching KL constraint.
+  \item \emph{Numerical blow-up in $\BCE$:} When $\max_{k\neq y} p_{\btheta}(\bx')_k \to 1$, $-\log(1 - \max_{k\neq y} p_{\btheta}(\bx')_k) \to \infty$. \textbf{Safeguard:} Following official MART, we evaluate $-\log(\max(1.0001 - \max_{k\neq y} p_{\btheta}(\bx')_k,\, 10^{-4}))$, keeping losses finite with non-zero gradients everywhere.
+  \item \emph{Reward-hacking distortion $r$:} Differentiating through SSIM or letting the inner adversary exploit $w(r)$ could push perturbations to maximize $r$ to escape penalty. \textbf{Safeguard:} $r(\bx,\bx')$ is computed under \texttt{torch.no\_grad()}, and the inner attack remains standard hard-label CE PGD-10.
+\end{enumerate}
+
+\subsection{Task 2: Master Evaluation and Validation Curves}
+Table~\ref{tab:part_c} reports \texttt{Loss-r} and \texttt{Loss-c} alongside \texttt{AT-8} and the best models of Parts A (\texttt{Soft-4}) and B (\texttt{Label-c}); Figure~\ref{fig:val_curves} plots their validation PGD-10 trajectories across all 40 epochs. Together, Tables~\ref{tab:part_a}, \ref{tab:part_b}, and \ref{tab:part_c} report every metric for all 8 models in Table~1 of the assignment.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Part C master comparison: \texttt{AT-8}, best Part A (\texttt{Soft-4}), best Part B (\texttt{Label-c}), \texttt{Loss-r}, and \texttt{Loss-c}.}
+  \label{tab:part_c}
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{@{}lcccccccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Best Ep} & \textbf{Best Clean} & \textbf{Best PGD-20} & \textbf{Final Clean} & \textbf{Final PGD-20} & \textbf{Gap (pp)} & \textbf{1k PGD-20} & \textbf{1k AA} \\
+    \midrule
+    \texttt{AT-8}    & 38 & 81.28\% & 49.75\% & 81.67\% & 49.56\% & $+0.19$ & 48.5\% & 45.6\% \\
+    \texttt{Soft-4}  & 40 & 83.84\% & 48.68\% & 83.84\% & 48.63\% & $+0.05$ & 47.9\% & 45.1\% \\
+    \texttt{Label-c} & 36 & \textbf{84.63\%} & 48.33\% & \textbf{84.77\%} & 48.67\% & $-0.34$ & 48.3\% & \textbf{46.4\%} \\
+    \texttt{Loss-r}  & 35 & 75.27\% & 51.25\% & 75.38\% & 51.86\% & \textbf{$-0.61$} & \textbf{52.0\%} & 45.8\% \\
+    \texttt{Loss-c}  & 38 & 75.57\% & \textbf{52.30\%} & 76.05\% & \textbf{51.97\%} & $+0.33$ & 51.3\% & 45.2\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.78\linewidth,
+      height=5.6cm,
+      xlabel={Epoch},
+      ylabel={Validation PGD-10 Accuracy (\%)},
+      xmin=1, xmax=40,
+      ymin=8, ymax=58,
+      ytick={10,20,30,40,50},
+      grid=major,
+      grid style={dotted, gray!55},
+      legend pos=south east,
+      legend columns=2,
+      legend style={font=\footnotesize, fill=white, fill opacity=0.92, draw=gray!50},
+      tick label style={font=\footnotesize},
+      label style={font=\small},
+      every axis plot/.append style={line width=1.4pt},
+    ]
+      \addplot[color=red!75!black] table[x=epoch, y=AT8] {figures/val_pgd10_curves.dat};
+      \addlegendentry{\texttt{AT-8}}
+      \addplot[color=blue!70!black] table[x=epoch, y=Soft4] {figures/val_pgd10_curves.dat};
+      \addlegendentry{\texttt{Soft-4}}
+      \addplot[color=green!55!black] table[x=epoch, y=Labelc] {figures/val_pgd10_curves.dat};
+      \addlegendentry{\texttt{Label-c}}
+      \addplot[color=violet!85!black] table[x=epoch, y=Lossr] {figures/val_pgd10_curves.dat};
+      \addlegendentry{\texttt{Loss-r}}
+      \addplot[color=orange!90!black, dashed] table[x=epoch, y=Lossc] {figures/val_pgd10_curves.dat};
+      \addlegendentry{\texttt{Loss-c}}
+      \draw[dashed, gray!80, line width=0.8pt] (axis cs:20,8) -- (axis cs:20,58);
+      \draw[dashed, gray!80, line width=0.8pt] (axis cs:30,8) -- (axis cs:30,58);
+      \node[anchor=west, font=\scriptsize, text=subtle] at (axis cs:20.4,34) {LR / 10};
+      \node[anchor=west, font=\scriptsize, text=subtle] at (axis cs:30.4,34) {LR / 10};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Validation PGD-10 accuracy across epochs for all models in Table~\ref{tab:part_c} (\texttt{AT-8}, \texttt{Soft-4}, \texttt{Label-c}, \texttt{Loss-r}, \texttt{Loss-c}). MART-based loss methods (\texttt{Loss-r}/\texttt{Loss-c}) overtake all label-based models on PGD-10 after epoch 20, while \texttt{Soft-4} and \texttt{Label-c} remain stable without late-epoch decay.}
+  \label{fig:val_curves}
+\end{figure}
+
+\subsection{Task 3: Analysis and Questions}
+\begin{itemize}
+  \item \textbf{Does per-sample $r$ help compared with constant $\bar{r}$ in Part C?} \textbf{Yes, on overfitting gap and worst-case robustness.} Unlike Part B (where $r$ shifted targets toward a noisy reference), Part C uses no reference network: softening $\BCE$ and relaxing KL consistency on high-$r$ samples acted as beneficial per-sample regularization. \texttt{Loss-r} eliminated overfitting completely ($\Delta_{\mathrm{gap}} = -0.61\text{ pp}$ vs.\ $+0.33\text{ pp}$ for \texttt{Loss-c}) and beat \texttt{Loss-c} on both 1k PGD-20 ($52.0\%$ vs.\ $51.3\%$) and 1k AutoAttack ($45.8\%$ vs.\ $45.2\%$), trading only $0.67\text{ pp}$ in final clean accuracy ($75.38\%$ vs.\ $76.05\%$).
+  \item \textbf{Which strategy reduces the robust overfitting gap most, modifying the labels or modifying the loss, and at what cost in clean accuracy?} \textbf{Modifying the loss (\texttt{Loss-r})} achieved the most negative overfitting gap ($-0.61\text{ pp}$, continuing to gain robustness from epoch 35 to 40) and highest full-test PGD-20 ($51.86\%$), \textbf{but at a steep $-6.29\text{ pp}$ clean-accuracy cost} relative to \texttt{AT-8} ($75.38\%$ vs.\ $81.67\%$, and $-9.39\text{ pp}$ below \texttt{Label-c}) because MART lacks an explicit clean CE term and applies strong $\BCE$ + $\lambda=8$ consistency. Conversely, \textbf{modifying the labels} reduced the gap to near-zero/negative (\texttt{Soft-4}: $+0.05\text{ pp}$; \texttt{Label-c}: $-0.34\text{ pp}$) with \textbf{no clean-accuracy cost---instead gaining $+2.17\text{ to }+3.10\text{ pp}$ clean accuracy} ($83.84\%$, $84.77\%$) and achieving the \textbf{overall highest AutoAttack accuracy ($46.4\%$ for \texttt{Label-c})}, at the sole cost of requiring a pretrained reference model (\texttt{AT-4}).
+  \item \textbf{Is the ranking of the models the same under PGD-20 and AutoAttack on the first 1,000 test images?} \textbf{No---the ranking flips substantially:}
+    \begin{itemize}
+      \item \emph{1k PGD-20 (Table~\ref{tab:part_c} models):} \texttt{Loss-r} ($52.0\%$) $>$ \texttt{Loss-c} ($51.3\%$) $>$ \texttt{AT-8} ($48.5\%$) $>$ \texttt{Label-c} ($48.3\%$) $>$ \texttt{Soft-4} ($47.9\%$).
+      \item \emph{1k AutoAttack (Table~\ref{tab:part_c} models):} \textbf{\texttt{Label-c} ($46.4\%$)} $>$ \texttt{Loss-r} ($45.8\%$) $>$ \textbf{\texttt{AT-8} ($45.6\%$)} $>$ \texttt{Loss-c} ($45.2\%$) $>$ \texttt{Soft-4} ($45.1\%$).
+    \end{itemize}
+    Across all 8 models (Tables~\ref{tab:part_a}--\ref{tab:part_c}), \texttt{Label-c} jumps from \textbf{5th place under PGD-20 ($48.3\%$) to 1st place under AutoAttack ($46.4\%$)}, losing only $1.9\text{ pp}$ between PGD-20 and AutoAttack. By contrast, MART-based \texttt{Loss-r} and \texttt{Loss-c} drop $6.2\text{ pp}$ and $6.1\text{ pp}$ ($52.0\% \to 45.8\%$ and $51.3\% \to 45.2\%$), causing \texttt{AT-8} ($45.6\%$) to overtake \texttt{Loss-c} ($45.2\%$), while \texttt{Soft-4} ($45.1\%$) also overtakes \texttt{Soft-8} ($44.9\%$). This confirms Croce \& Hein's~\cite{croce2020} finding that standard CE PGD-20 overestimates the robustness of margin-boosted losses like MART's $\BCE$, whereas diverse AutoAttack (\texttt{APGD-CE}, \texttt{APGD-DLR}, \texttt{FAB}, \texttt{Square}) reveals that soft-label TRADES training (\texttt{Label-c}) produces the most genuinely reliable robust margins alongside superior clean accuracy.
+\end{itemize}
+
+% ============================================================================
+\begin{thebibliography}{9}
+\footnotesize
+\setlength{\itemsep}{1pt}
+\bibitem{madry2018} A.~Madry, A.~Makelov, L.~Schmidt, D.~Tsipras, and A.~Vladu. Towards deep learning models resistant to adversarial attacks. \emph{ICLR}, 2018.
+\bibitem{rice2020} L.~Rice, E.~Wong, and J.~Z.~Kolter. Overfitting in adversarially robust deep learning. \emph{ICML}, 2020.
+\bibitem{chen2021} T.~Chen, Z.~Zhang, S.~Liu, S.~Chang, and Z.~Wang. Robust overfitting may be mitigated by properly learned smoothening. \emph{ICLR}, 2021.
+\bibitem{krizhevsky2009} A.~Krizhevsky. Learning multiple layers of features from tiny images. Technical Report, Univ.\ of Toronto, 2009.
+\bibitem{he2016} K.~He, X.~Zhang, S.~Ren, and J.~Sun. Deep residual learning for image recognition. \emph{CVPR}, 2016.
+\bibitem{croce2020} F.~Croce and M.~Hein. Reliable evaluation of adversarial robustness with an ensemble of diverse parameter-free attacks. \emph{ICML}, 2020.
+\bibitem{wang2004} Z.~Wang, A.~C.~Bovik, H.~R.~Sheikh, and E.~P.~Simoncelli. Image quality assessment: From error visibility to structural similarity. \emph{IEEE Trans.\ Image Processing}, 13(4):600--612, 2004.
+\bibitem{zhang2019} H.~Zhang, Y.~Yu, J.~Jiao, E.~P.~Xing, L.~El~Ghaoui, and M.~I.~Jordan. Theoretically principled trade-off between robustness and accuracy. \emph{ICML}, 2019.
+\bibitem{wang2020} Y.~Wang, D.~Zou, J.~Yi, J.~Bailey, X.~Ma, and Q.~Gu. Improving adversarial robustness requires revisiting misclassified examples. \emph{ICLR}, 2020.
+\end{thebibliography}
+
+\end{document}

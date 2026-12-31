@@ -120,6 +120,7 @@ def run_parallel_commands(jobs: List[Tuple[str, List[str]]], log_dir: str) -> No
 
 
 def _train_cmd(model: str, device: str, args: argparse.Namespace, extra: List[str] | None = None) -> List[str]:
+    """Build subprocess argv list to train ``model`` on ``device``."""
     cmd = [
         sys.executable, "-m", "scripts.train",
         "--model", model,
@@ -136,6 +137,7 @@ def _train_cmd(model: str, device: str, args: argparse.Namespace, extra: List[st
 
 
 def _eval_cmd(model: str, device: str, args: argparse.Namespace) -> List[str]:
+    """Build subprocess argv list to evaluate ``model`` on ``device``."""
     cmd = [
         sys.executable, "-m", "scripts.eval_model",
         "--model", model,
@@ -189,7 +191,7 @@ def parse_args() -> argparse.Namespace:
         help="Part B inner PGD-10 objective (default: ce).",
     )
     parser.add_argument("--best-part-a", type=str, default="Soft-4", choices=["Soft-4", "Soft-8"])
-    parser.add_argument("--best-part-b", type=str, default="Label-r", choices=["Label-r", "Label-c"])
+    parser.add_argument("--best-part-b", type=str, default="Label-c", choices=["Label-r", "Label-c"])
     parser.add_argument("--skip-autoattack", action="store_true")
     return parser.parse_args()
 

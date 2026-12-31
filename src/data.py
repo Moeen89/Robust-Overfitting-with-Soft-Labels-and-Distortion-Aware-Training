@@ -22,7 +22,6 @@ from torchvision import datasets, transforms
 
 CIFAR10_TGZ_MD5: str = "c58f30108f718f92721af3b95e74349a"
 CIFAR10_MIRRORS: Tuple[str, ...] = (
-    "https://ossci-datasets.s3.amazonaws.com/cifar/cifar-10-python.tar.gz",
     "https://air-example-data.s3.us-west-2.amazonaws.com/cifar-10-python.tar.gz",
     "https://huggingface.co/datasets/liangnanying/cifar-10-python/resolve/main/cifar-10-python.tar.gz",
     "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz",

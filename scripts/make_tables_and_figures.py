@@ -43,7 +43,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--best-part-b",
         type=str,
-        default="Label-r",
+        default="Label-c",
         choices=["Label-r", "Label-c"],
         help="Best Part B model to include in Part C comparison.",
     )
